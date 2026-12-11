@@ -1,0 +1,32 @@
+# Gizli bilgiler
+secrets.yaml
+**/secrets.yaml
+local.properties
+
+# ESPHome
+.esphome/
+**/.esphome/
+
+# PlatformIO
+firmware/.pio/
+.vscode/
+
+# Android / Gradle
+android/.gradle/
+android/**/build/
+android/.idea/
+android/.kotlin/
+*.iml
+*.keystore
+*.jks
+
+# Derlenmiş / büyük dosyalar
+*.apk
+*.bin
+*.bin.gz
+*.bak
+backup/
+
+# Sistem
+.DS_Store
+Thumbs.db

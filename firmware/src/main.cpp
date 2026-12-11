@@ -1,0 +1,1802 @@
+// magicube firmware - GeekMagic HelloCubic Lite (ESP8266 + ST7789 240x240)
+//
+// - Açılış animasyonu: hiperuzay yıldızları -> ışık patlaması -> gölgeli dönen küp + synthwave zemin
+// - Wi-Fi: kayıtlı ağa bağlanamazsa "magicube" hotspot'u + captive portal
+// - Ekran: saat (5 stil, renk modları, geçiş animasyonları) + tarih; arkada JPG veya GIF
+// - Uygulama bağlanınca radar animasyonu, dosya yüklenirken Win98 tarzı kopyalama penceresi
+//   (hepsi kodla çiziliyor, dosya sisteminde yer kaplamaz)
+// - Saate göre parlaklık (gece modu, yumuşak geçiş)
+// - HTTP API (/api/...), mDNS: magicube.local, _magicube._tcp, OTA: /update
+
+#include <Arduino.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266HTTPUpdateServer.h>
+#include <ESP8266mDNS.h>
+#include <WiFiManager.h>
+#include <LittleFS.h>
+#include <ArduinoJson.h>
+#include <TFT_eSPI.h>
+#include <AnimatedGIF.h>
+#include <TJpg_Decoder.h>
+#include <time.h>
+#include <math.h>
+#include <vector>
+#include <algorithm>
+#include <new>
+
+static const char *FW_VERSION = "1.1.0";
+static const char *DEVICE_NAME = "magicube";
+
+#define W 240
+#define H 240
+#define SH 2  // saat gölgesi kayması (piksel)
+
+TFT_eSPI tft;
+AnimatedGIF *gif = nullptr;   // sadece GIF gösterilirken ayrılır (~24 KB)
+ESP8266WebServer server(80);
+ESP8266HTTPUpdateServer updater;
+WiFiManager *wm = nullptr;          // sadece bağlanırken ayrılır
+
+// ---------------------------------------------------------------- ayarlar
+enum ClockStyle { ST_CLASSIC, ST_SEGMENT, ST_LED, ST_ANALOG, ST_STACKED, ST_COUNT };
+enum ColorMode { CM_SOLID, CM_RAINBOW, CM_NEON };
+enum ClockAnim { CA_NONE, CA_SLIDE, CA_GLITCH };
+
+struct Settings {
+  uint8_t brightness = 80;        // 0..100 (gündüz)
+  uint32_t clockColor = 0xFFFFFF; // 0xRRGGBB
+  uint32_t dateColor = 0xE0E0E0;
+  uint32_t shadowColor = 0x000000;
+  bool shadow = true;
+  bool showClock = true;
+  bool h24 = true;
+  uint8_t rotation = 0;
+  bool invert = true;
+  bool mirror = true;             // küpün prizması görüntüyü yansıtır
+  uint16_t slideSec = 0;          // 0 = slayt gösterisi kapalı
+  String tz = "<+03>-3";          // POSIX TZ (İstanbul)
+  String current = "";            // seçili arka plan dosyası
+  uint8_t clockStyle = ST_CLASSIC;
+  uint8_t colorMode = CM_SOLID;
+  uint8_t clockAnim = CA_SLIDE;
+  bool blink = true;              // iki nokta saniyede bir yanıp söner
+  bool seconds = true;            // analog saatte saniye ibresi
+  bool nightOn = false;           // saate göre parlaklık
+  uint8_t nightFrom = 23;         // saat (0..23)
+  uint8_t nightTo = 7;
+  uint8_t nightBri = 10;          // 0..100
+  uint8_t clockAlpha = 100;       // saat opaklığı 10..100
+  bool showSec = false;           // dijital saatte saniye
+  int8_t posX = 0, posY = 0;      // saat bloğunun kayması (-40..40)
+  String text = "";               // ekrana ek yazı (ASCII)
+  uint8_t textPos = 0;            // 0 = üst, 1 = alt
+  uint32_t textColor = 0xFFFFFF;
+  uint16_t alarmFlashMs = 250;    // alarmda beyaz/siyah değişim hızı
+  uint16_t alarmDur = 60;         // alarm süresi (sn)
+} cfg;
+
+struct Alarm { uint8_t h, m, days; bool on; String label; };   // days: bit0=Pazar..bit6=Cmt, 0=bir kez
+std::vector<Alarm> alarms;
+
+// ---------------------------------------------------------------- durum
+enum BgType { BG_NONE, BG_JPG, BG_GIF };
+BgType bgType = BG_NONE;
+String bgName;
+
+struct FileInfo { String name; uint32_t size; };
+std::vector<FileInfo> files;
+
+bool portalMode = false;
+bool safeMode = false;          // üst üste çökmede: sadece Wi-Fi + /update
+uint32_t bootOkAt = 0;
+struct RtcBoot { uint32_t magic; uint32_t crashes; };
+#define RTC_MAGIC 0x6D637562
+bool servicesUp = false;
+uint32_t ipScreenUntil = 0;
+uint32_t saveAt = 0;
+
+int MASK_Y0 = 40;                   // saat bloğunun üstü (posY ile kayar)
+int gPosX = 0;
+#define MASK_ROWS 160
+uint8_t gMask[MASK_ROWS * W / 8];   // saat+tarih maskesi (1 bit/piksel), satır 40..199
+int gMaskY0 = H, gMaskY1 = -1, gDateY = H;
+uint16_t gClockBE, gDateBE, gShadowBE, gNeonClockBE, gNeonDateBE, gTextBE;
+#define TEXT_ROWS 28
+uint8_t *gTextMask = nullptr;       // sadece yazı varken ayrılır
+bool gTextOn = false;
+int gTextY = 4;
+String gTextOverride;               // alarm sırasında etiket
+bool gForce = false;                // alarm: tek renk zorla
+uint16_t gForceBE = 0;
+uint16_t *gRainLUT = nullptr;       // gökkuşağı modu: sütun başına renk (big-endian), sadece o modda ayrılır
+float gHue = 0;
+bool gGlitch = false;
+int8_t gOffX[MASK_ROWS];
+int dirtyY0 = 0, dirtyY1 = H - 1;
+int jpgY0 = 0, jpgY1 = H - 1;
+long lastKey = -99;
+long lastSec = -1;
+char gCurHM[12] = "--:--", gPrevHM[12] = "--:--";
+
+uint32_t nextFrameAt = 0, shownAt = 0;
+uint16_t lineBuf[W];
+File gifFile, uploadFile;
+bool uploadOk = false;
+String uploadName;
+
+// parlaklık
+float briCur = 0;
+uint32_t previewUntil = 0, briTickAt = 0;
+uint8_t previewVal = 0;
+
+// ---------------------------------------------------------------- yardımcılar
+static inline uint16_t be16(uint16_t c) { return (c >> 8) | (c << 8); }
+static inline uint16_t rgb565(uint32_t rgb) {
+  return ((rgb >> 8) & 0xF800) | ((rgb >> 5) & 0x07E0) | ((rgb >> 3) & 0x001F);
+}
+static uint16_t hsv565(float h, float s, float v) {
+  h = fmodf(h, 360.0f); if (h < 0) h += 360.0f;
+  float c = v * s, x = c * (1 - fabsf(fmodf(h / 60.0f, 2) - 1)), m = v - c;
+  float r, g, b;
+  if (h < 60) { r = c; g = x; b = 0; } else if (h < 120) { r = x; g = c; b = 0; }
+  else if (h < 180) { r = 0; g = c; b = x; } else if (h < 240) { r = 0; g = x; b = c; }
+  else if (h < 300) { r = x; g = 0; b = c; } else { r = c; g = 0; b = x; }
+  return tft.color565((r + m) * 255, (g + m) * 255, (b + m) * 255);
+}
+// a ve b native RGB565; alpha 0..32 (b'nin payı)
+static inline uint16_t blend565(uint16_t a, uint16_t b, uint8_t alpha) {
+  const uint32_t ia = 32 - alpha;
+  uint16_t r = (((a >> 11) * ia) + ((b >> 11) * alpha)) >> 5;
+  uint16_t g = ((((a >> 5) & 63) * ia) + (((b >> 5) & 63) * alpha)) >> 5;
+  uint16_t bl = (((a & 31) * ia) + ((b & 31) * alpha)) >> 5;
+  return (r << 11) | (g << 5) | bl;
+}
+static inline uint16_t blendBE(uint16_t aBE, uint16_t bBE, uint8_t alpha) {
+  return be16(blend565(be16(aBE), be16(bBE), alpha));
+}
+static float easeOutBack(float x) { const float c1 = 1.70158f, c3 = c1 + 1; x -= 1; return 1 + c3 * x * x * x + c1 * x * x; }
+static float easeOutCubic(float x) { x = 1 - x; return 1 - x * x * x; }
+static float smooth01(float x) { if (x < 0) return 0; if (x > 1) return 1; return x * x * (3 - 2 * x); }
+static float clamp01(float x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
+
+static String colorToHex(uint32_t c) { char b[8]; snprintf(b, 8, "#%06X", (unsigned)(c & 0xFFFFFF)); return b; }
+static uint32_t hexToColor(const char *s, uint32_t def) {
+  if (!s) return def; if (*s == '#') s++;
+  if (strlen(s) != 6) return def;
+  return strtoul(s, nullptr, 16) & 0xFFFFFF;
+}
+
+void setBacklight(uint8_t level) {
+#if BL_ACTIVE_LOW
+  analogWrite(PIN_BL, 255 - level);
+#else
+  analogWrite(PIN_BL, level);
+#endif
+}
+
+// ---------------------------------------------------------------- parlaklık (gece modu)
+bool timeValid() { return time(nullptr) > 1700000000; }
+bool isNight() {
+  if (!cfg.nightOn || !timeValid() || cfg.nightFrom == cfg.nightTo) return false;
+  time_t now = time(nullptr); struct tm t; localtime_r(&now, &t);
+  const int h = t.tm_hour;
+  if (cfg.nightFrom < cfg.nightTo) return h >= cfg.nightFrom && h < cfg.nightTo;
+  return h >= cfg.nightFrom || h < cfg.nightTo;
+}
+uint8_t wantedBrightness() {
+  if (previewUntil && millis() < previewUntil) return previewVal;
+  previewUntil = 0;
+  return isNight() ? cfg.nightBri : cfg.brightness;
+}
+void applyBrightness() {          // anında
+  briCur = map(wantedBrightness(), 0, 100, 0, 255);
+  setBacklight((uint8_t)briCur);
+}
+void briTick() {                  // yumuşak geçiş
+  if (millis() < briTickAt) return;
+  briTickAt = millis() + 20;
+  const float target = map(wantedBrightness(), 0, 100, 0, 255);
+  const float d = target - briCur;
+  if (fabsf(d) < 0.5f) { if (briCur != target) { briCur = target; setBacklight((uint8_t)briCur); } return; }
+  float step = fabsf(d) / 25.0f; if (step < 0.6f) step = 0.6f;
+  briCur += d > 0 ? min(step, d) : max(-step, d);
+  setBacklight((uint8_t)(briCur + 0.5f));
+}
+
+// Döndürme + ayna. MX (sütun aynası) panelin 240 sütununa tam oturduğu için ofset gerektirmez.
+void applyOrientation() {
+  tft.setRotation(cfg.rotation);
+  if (cfg.mirror) {
+    static const uint8_t mad[4] = {
+      TFT_MAD_COLOR_ORDER,
+      TFT_MAD_MX | TFT_MAD_MV | TFT_MAD_COLOR_ORDER,
+      TFT_MAD_MX | TFT_MAD_MY | TFT_MAD_COLOR_ORDER,
+      TFT_MAD_MV | TFT_MAD_MY | TFT_MAD_COLOR_ORDER};
+    tft.writecommand(TFT_MADCTL);
+    tft.writedata(mad[cfg.rotation & 3] ^ TFT_MAD_MX);
+  }
+}
+
+void updateRainbow() {
+  if (cfg.colorMode != CM_RAINBOW) { free(gRainLUT); gRainLUT = nullptr; return; }
+  if (!gRainLUT) gRainLUT = (uint16_t *)malloc(W * 2);
+  if (!gRainLUT) return;
+  for (int x = 0; x < W; x++) gRainLUT[x] = be16(hsv565(gHue + x * 1.3f, 0.85f, 1.0f));
+}
+void applyColors() {
+  const uint16_t c = rgb565(cfg.clockColor), d = rgb565(cfg.dateColor);
+  gClockBE = be16(c);
+  gDateBE = be16(d);
+  gShadowBE = be16(rgb565(cfg.shadowColor));
+  gNeonClockBE = be16(blend565(c, 0xFFFF, 20));   // neon: beyaza yakın çekirdek
+  gNeonDateBE = be16(blend565(d, 0xFFFF, 20));
+  gTextBE = be16(rgb565(cfg.textColor));
+  updateRainbow();
+}
+
+// ---------------------------------------------------------------- ayar kaydı
+void settingsToJson(JsonObject o) {
+  o["brightness"] = cfg.brightness;
+  o["clockColor"] = colorToHex(cfg.clockColor);
+  o["dateColor"] = colorToHex(cfg.dateColor);
+  o["shadowColor"] = colorToHex(cfg.shadowColor);
+  o["shadow"] = cfg.shadow;
+  o["showClock"] = cfg.showClock;
+  o["h24"] = cfg.h24;
+  o["rotation"] = cfg.rotation;
+  o["invert"] = cfg.invert;
+  o["mirror"] = cfg.mirror;
+  o["slideSec"] = cfg.slideSec;
+  o["tz"] = cfg.tz;
+  o["current"] = cfg.current;
+  o["clockStyle"] = cfg.clockStyle;
+  o["colorMode"] = cfg.colorMode;
+  o["clockAnim"] = cfg.clockAnim;
+  o["blink"] = cfg.blink;
+  o["seconds"] = cfg.seconds;
+  o["nightOn"] = cfg.nightOn;
+  o["nightFrom"] = cfg.nightFrom;
+  o["nightTo"] = cfg.nightTo;
+  o["nightBri"] = cfg.nightBri;
+  o["clockAlpha"] = cfg.clockAlpha;
+  o["showSec"] = cfg.showSec;
+  o["posX"] = cfg.posX;
+  o["posY"] = cfg.posY;
+  o["text"] = cfg.text;
+  o["textPos"] = cfg.textPos;
+  o["textColor"] = colorToHex(cfg.textColor);
+  o["alarmFlashMs"] = cfg.alarmFlashMs;
+  o["alarmDur"] = cfg.alarmDur;
+  JsonArray a = o["alarms"].to<JsonArray>();
+  for (auto &al : alarms) {
+    JsonObject j = a.add<JsonObject>();
+    j["h"] = al.h; j["m"] = al.m; j["d"] = al.days; j["on"] = al.on; j["l"] = al.label;
+  }
+}
+void settingsFromJson(JsonObjectConst o) {
+  if (o["brightness"].is<int>()) cfg.brightness = constrain(o["brightness"].as<int>(), 0, 100);
+  if (o["clockColor"].is<const char *>()) cfg.clockColor = hexToColor(o["clockColor"], cfg.clockColor);
+  if (o["dateColor"].is<const char *>()) cfg.dateColor = hexToColor(o["dateColor"], cfg.dateColor);
+  if (o["shadowColor"].is<const char *>()) cfg.shadowColor = hexToColor(o["shadowColor"], cfg.shadowColor);
+  if (o["shadow"].is<bool>()) cfg.shadow = o["shadow"];
+  if (o["showClock"].is<bool>()) cfg.showClock = o["showClock"];
+  if (o["h24"].is<bool>()) cfg.h24 = o["h24"];
+  if (o["rotation"].is<int>()) cfg.rotation = o["rotation"].as<int>() & 3;
+  if (o["invert"].is<bool>()) cfg.invert = o["invert"];
+  if (o["mirror"].is<bool>()) cfg.mirror = o["mirror"];
+  if (o["slideSec"].is<int>()) cfg.slideSec = constrain(o["slideSec"].as<int>(), 0, 86400);
+  if (o["tz"].is<const char *>()) cfg.tz = o["tz"].as<const char *>();
+  if (o["current"].is<const char *>()) cfg.current = o["current"].as<const char *>();
+  if (o["clockStyle"].is<int>()) cfg.clockStyle = constrain(o["clockStyle"].as<int>(), 0, ST_COUNT - 1);
+  if (o["colorMode"].is<int>()) cfg.colorMode = constrain(o["colorMode"].as<int>(), 0, 2);
+  if (o["clockAnim"].is<int>()) cfg.clockAnim = constrain(o["clockAnim"].as<int>(), 0, 2);
+  if (o["blink"].is<bool>()) cfg.blink = o["blink"];
+  if (o["seconds"].is<bool>()) cfg.seconds = o["seconds"];
+  if (o["nightOn"].is<bool>()) cfg.nightOn = o["nightOn"];
+  if (o["nightFrom"].is<int>()) cfg.nightFrom = constrain(o["nightFrom"].as<int>(), 0, 23);
+  if (o["nightTo"].is<int>()) cfg.nightTo = constrain(o["nightTo"].as<int>(), 0, 23);
+  if (o["nightBri"].is<int>()) cfg.nightBri = constrain(o["nightBri"].as<int>(), 0, 100);
+  if (o["clockAlpha"].is<int>()) cfg.clockAlpha = constrain(o["clockAlpha"].as<int>(), 10, 100);
+  if (o["showSec"].is<bool>()) cfg.showSec = o["showSec"];
+  if (o["posX"].is<int>()) cfg.posX = constrain(o["posX"].as<int>(), -40, 40);
+  if (o["posY"].is<int>()) cfg.posY = constrain(o["posY"].as<int>(), -40, 40);
+  if (o["text"].is<const char *>()) {
+    String t = o["text"].as<const char *>(), c;
+    for (size_t i = 0; i < t.length() && c.length() < 40; i++) if (t[i] >= 32 && t[i] < 127) c += t[i];
+    cfg.text = c;
+  }
+  if (o["textPos"].is<int>()) cfg.textPos = o["textPos"].as<int>() ? 1 : 0;
+  if (o["textColor"].is<const char *>()) cfg.textColor = hexToColor(o["textColor"], cfg.textColor);
+  if (o["alarmFlashMs"].is<int>()) cfg.alarmFlashMs = constrain(o["alarmFlashMs"].as<int>(), 60, 2000);
+  if (o["alarmDur"].is<int>()) cfg.alarmDur = constrain(o["alarmDur"].as<int>(), 5, 600);
+  if (o["alarms"].is<JsonArrayConst>()) {
+    alarms.clear();
+    for (JsonObjectConst j : o["alarms"].as<JsonArrayConst>()) {
+      if (alarms.size() >= 10) break;
+      Alarm al;
+      al.h = constrain(j["h"] | 7, 0, 23); al.m = constrain(j["m"] | 0, 0, 59);
+      al.days = (j["d"] | 0) & 0x7F; al.on = j["on"] | true;
+      String l = j["l"] | ""; String c;
+      for (size_t i = 0; i < l.length() && c.length() < 20; i++) if (l[i] >= 32 && l[i] < 127) c += l[i];
+      al.label = c;
+      alarms.push_back(al);
+    }
+  }
+}
+void loadSettings() {
+  File f = LittleFS.open("/config.json", "r");
+  if (!f) return;
+  JsonDocument doc;
+  if (!deserializeJson(doc, f)) settingsFromJson(doc.as<JsonObjectConst>());
+  f.close();
+}
+void saveSettings() {
+  JsonDocument doc;
+  settingsToJson(doc.to<JsonObject>());
+  File f = LittleFS.open("/config.json", "w");
+  if (!f) return;
+  serializeJson(doc, f);
+  f.close();
+}
+
+// ---------------------------------------------------------------- dosyalar
+static bool isMedia(const String &n) { return n.endsWith(".jpg") || n.endsWith(".gif"); }
+
+void refreshFiles() {
+  files.clear();
+  Dir d = LittleFS.openDir("/bg");
+  while (d.next()) {
+    String n = d.fileName();
+    if (isMedia(n)) files.push_back({n, (uint32_t)d.fileSize()});
+  }
+  std::sort(files.begin(), files.end(), [](const FileInfo &a, const FileInfo &b) { return a.name < b.name; });
+}
+bool fileExists(const String &n) {
+  for (auto &f : files) if (f.name == n) return true;
+  return false;
+}
+String sanitizeName(String n) {
+  int slash = n.lastIndexOf('/'); if (slash >= 0) n = n.substring(slash + 1);
+  slash = n.lastIndexOf('\\'); if (slash >= 0) n = n.substring(slash + 1);
+  n.toLowerCase();
+  if (n.endsWith(".jpeg")) n = n.substring(0, n.length() - 5) + ".jpg";
+  String out;
+  for (size_t i = 0; i < n.length(); i++) {
+    char c = n[i];
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') out += c;
+  }
+  if (!isMedia(out) || out.length() < 5 || out.length() > 28 || out[0] == '.') return "";
+  return out;
+}
+
+// ---------------------------------------------------------------- saat maskesi ve bindirme
+static inline bool maskAt(int x, int y) {
+  y -= MASK_Y0;
+  if ((unsigned)y >= MASK_ROWS || (unsigned)x >= W) return false;
+  return gMask[y * (W / 8) + (x >> 3)] & (0x80 >> (x & 7));
+}
+// neon parıltısı: 2 = yakın, 1 = uzak, 0 = yok
+static inline uint8_t glowAt(int x, int y) {
+  if (maskAt(x - 2, y) || maskAt(x + 2, y) || maskAt(x, y - 2) || maskAt(x, y + 2) ||
+      maskAt(x - 1, y - 1) || maskAt(x + 1, y + 1) || maskAt(x + 1, y - 1) || maskAt(x - 1, y + 1)) return 2;
+  if (maskAt(x - 4, y) || maskAt(x + 4, y) || maskAt(x, y - 4) || maskAt(x, y + 4) ||
+      maskAt(x - 3, y - 3) || maskAt(x + 3, y + 3) || maskAt(x + 3, y - 3) || maskAt(x - 3, y + 3)) return 1;
+  return 0;
+}
+static inline int overlayPad() { return cfg.colorMode == CM_NEON ? 4 : (gGlitch ? 6 : SH); }
+static inline bool textAt(int x, int y) {
+  y -= gTextY;
+  if ((unsigned)y >= TEXT_ROWS || (unsigned)x >= W) return false;
+  return gTextMask[y * (W / 8) + (x >> 3)] & (0x80 >> (x & 7));
+}
+static inline void putA(uint16_t &px, uint16_t c, uint8_t a) { px = a >= 32 ? c : blendBE(px, c, a); }
+
+// Bir satır pikselin (big-endian RGB565) üstüne yazı + saat/tarih bindirir
+static void overlayLine(uint16_t *px, int x0, int y, int w) {
+  const uint8_t A = gForce ? 32 : (cfg.clockAlpha * 32 + 50) / 100;
+  // ek yazı
+  if (gTextOn && y >= gTextY && y < gTextY + TEXT_ROWS + SH) {
+    const uint16_t tc = gForce ? gForceBE : gTextBE;
+    for (int i = 0; i < w; i++) {
+      const int x = x0 + i;
+      if (textAt(x, y)) putA(px[i], tc, A);
+      else if (!gForce && cfg.shadow && textAt(x - SH, y - SH)) putA(px[i], gShadowBE, A);
+    }
+  }
+  const int pad = overlayPad();
+  if (gMaskY1 < gMaskY0 || y < gMaskY0 - pad || y > gMaskY1 + pad || y >= H) return;
+  const bool isDate = y >= gDateY;
+  const bool neon = !gForce && cfg.colorMode == CM_NEON;
+  const bool rainbow = !gForce && cfg.colorMode == CM_RAINBOW && !isDate && gRainLUT;
+  const uint16_t fc = gForce ? gForceBE : (isDate ? gDateBE : gClockBE);
+  const uint16_t core = neon ? (isDate ? gNeonDateBE : gNeonClockBE) : fc;
+  const int my = y - MASK_Y0;
+  const int off = (gGlitch && my >= 0 && my < MASK_ROWS) ? gOffX[my] : 0;
+  static const uint16_t MAGENTA_BE = 0x1FF8, CYAN_BE = 0xFF07;
+  for (int i = 0; i < w; i++) {
+    const int x = x0 + i;
+    if (x < 0 || x >= W) continue;
+    const int xm = x - off;
+    if (maskAt(xm, y)) { putA(px[i], rainbow ? gRainLUT[x] : core, A); continue; }
+    if (gForce) continue;
+    if (gGlitch) {
+      if (maskAt(xm - 5, y)) { px[i] = MAGENTA_BE; continue; }
+      if (maskAt(xm + 5, y)) { px[i] = CYAN_BE; continue; }
+    }
+    if (neon) {
+      const uint8_t g = glowAt(xm, y);
+      if (g) px[i] = blendBE(px[i], rainbow ? gRainLUT[x] : fc, (g == 2 ? 22 : 11) * A / 32);
+      continue;
+    }
+    if (cfg.shadow && maskAt(xm - SH, y - SH)) putA(px[i], gShadowBE, A);
+  }
+}
+
+void buildText() {
+  const String &t = gTextOverride.length() ? gTextOverride : cfg.text;
+  const size_t TM = TEXT_ROWS * W / 8;
+  gTextOn = t.length() > 0;
+  gTextY = cfg.textPos ? H - TEXT_ROWS - 4 : 4;
+  if (!gTextOn) { free(gTextMask); gTextMask = nullptr; return; }
+  if (!gTextMask) gTextMask = (uint8_t *)malloc(TM);
+  if (!gTextMask) { gTextOn = false; return; }
+  memset(gTextMask, 0, TM);
+  TFT_eSprite spr(&tft);
+  spr.setColorDepth(1);
+  if (!spr.createSprite(W, TEXT_ROWS)) { gTextOn = false; return; }
+  spr.fillSprite(0);
+  spr.setTextColor(1);
+  spr.setTextDatum(MC_DATUM);
+  const int font = spr.textWidth(t, 4) <= 232 ? 4 : 2;
+  spr.drawString(t, W / 2, TEXT_ROWS / 2, font);
+  memcpy(gTextMask, spr.getPointer(), TM);
+  spr.deleteSprite();
+}
+
+// --- yazı biçimleri (glyph) ---
+static const uint8_t SEG_DIGITS[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+static const uint8_t LED_FONT[11][7] = {
+  {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},
+  {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E},
+  {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},
+  {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, {0x1F,0x01,0x02,0x04,0x08,0x08,0x08},
+  {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C},
+  {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}};
+int SEG_W = 46, SEG_H = 96, SEG_T = 11, LED_P = 9;
+int gClassicFont = 8;
+
+static void fillQuad(TFT_eSprite &s, int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3) {
+  s.fillTriangle(x0, y0, x1, y1, x2, y2, 1);
+  s.fillTriangle(x0, y0, x2, y2, x3, y3, 1);
+}
+static void thickLine(TFT_eSprite &s, float x0, float y0, float x1, float y1, float w) {
+  float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
+  if (len < 0.5f) return;
+  float nx = -dy / len * w / 2, ny = dx / len * w / 2;
+  fillQuad(s, x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny);
+  s.fillCircle(x1, y1, (int)(w / 2), 1);
+}
+// 7 segment: eğik (italik) altıgen segmentler
+static void segPoly(TFT_eSprite &s, int ox, int oy, const float *px, const float *py) {
+  int X[6], Y[6];
+  for (int i = 0; i < 6; i++) {
+    X[i] = ox + px[i] + (SEG_H / 2 - py[i]) * 0.14f;
+    Y[i] = oy + py[i];
+  }
+  for (int i = 1; i < 5; i++) s.fillTriangle(X[0], Y[0], X[i], Y[i], X[i + 1], Y[i + 1], 1);
+}
+static void segH(TFT_eSprite &s, int ox, int oy, float x0, float x1, float yc) {
+  const float t = SEG_T / 2.0f;
+  const float px[6] = {x0, x0 + t, x1 - t, x1, x1 - t, x0 + t};
+  const float py[6] = {yc, yc - t, yc - t, yc, yc + t, yc + t};
+  segPoly(s, ox, oy, px, py);
+}
+static void segV(TFT_eSprite &s, int ox, int oy, float xc, float y0, float y1) {
+  const float t = SEG_T / 2.0f;
+  const float px[6] = {xc, xc + t, xc + t, xc, xc - t, xc - t};
+  const float py[6] = {y0, y0 + t, y1 - t, y1, y1 - t, y0 + t};
+  segPoly(s, ox, oy, px, py);
+}
+static void drawSegDigit(TFT_eSprite &s, uint8_t bits, int ox, int oy) {
+  const float t = SEG_T / 2.0f, g = 1.5f, w = SEG_W, h = SEG_H;
+  if (bits & 0x01) segH(s, ox, oy, t + g, w - t - g, t);
+  if (bits & 0x02) segV(s, ox, oy, w - t, t + g, h / 2 - g);
+  if (bits & 0x04) segV(s, ox, oy, w - t, h / 2 + g, h - t - g);
+  if (bits & 0x08) segH(s, ox, oy, t + g, w - t - g, h - t);
+  if (bits & 0x10) segV(s, ox, oy, t, h / 2 + g, h - t - g);
+  if (bits & 0x20) segV(s, ox, oy, t, t + g, h / 2 - g);
+  if (bits & 0x40) segH(s, ox, oy, t + g, w - t - g, h / 2);
+}
+
+static int glyphW(TFT_eSprite &s, uint8_t st, char c) {
+  switch (st) {
+    case ST_SEGMENT: return c == ':' ? 16 : SEG_W;
+    case ST_LED: return c == ':' ? LED_P : 5 * LED_P;
+    default: { char b[2] = {c, 0}; return s.textWidth(b, gClassicFont); }
+  }
+}
+static int glyphH(TFT_eSprite &s, uint8_t st) {
+  switch (st) {
+    case ST_SEGMENT: return SEG_H;
+    case ST_LED: return 7 * LED_P;
+    default: return s.fontHeight(gClassicFont);
+  }
+}
+static int glyphGap(uint8_t st) {
+  switch (st) {
+    case ST_SEGMENT: return 6;
+    case ST_LED: return 7;
+    default: return gClassicFont == 8 ? -6 : 0;
+  }
+}
+static void drawGlyph(TFT_eSprite &s, uint8_t st, char c, int x, int y) {
+  switch (st) {
+    case ST_SEGMENT:
+      if (c == ':') {
+        const int sq = 10;
+        for (int k = 0; k < 2; k++) {
+          const int cy = y + (k == 0 ? SEG_H * 3 / 10 : SEG_H * 7 / 10);
+          const int sx = (SEG_H / 2 - (cy - y)) * 0.14f;
+          fillQuad(s, x + 3 + sx, cy - sq / 2, x + 3 + sq + sx, cy - sq / 2, x + 3 + sq + sx, cy + sq / 2, x + 3 + sx, cy + sq / 2);
+        }
+      } else if (c >= '0' && c <= '9') drawSegDigit(s, SEG_DIGITS[c - '0'], x, y);
+      else if (c == '-') drawSegDigit(s, 0x40, x, y);
+      break;
+    case ST_LED: {
+      if (c == ':') {
+        s.fillCircle(x + LED_P / 2, y + 2 * LED_P + LED_P / 2, LED_P / 2 - 1, 1);
+        s.fillCircle(x + LED_P / 2, y + 4 * LED_P + LED_P / 2, LED_P / 2 - 1, 1);
+        break;
+      }
+      const int gi = (c >= '0' && c <= '9') ? c - '0' : 10;
+      for (int r = 0; r < 7; r++)
+        for (int k = 0; k < 5; k++)
+          if (LED_FONT[gi][r] & (0x10 >> k)) s.fillCircle(x + k * LED_P + LED_P / 2, y + r * LED_P + LED_P / 2, LED_P / 2 - 1, 1);
+      break;
+    }
+    default: s.drawChar(c, x, y, gClassicFont);
+  }
+}
+
+// Bir dizi glyph'i ortalayarak çizer; değişen haneler p<1 iken aşağıdan yukarı kayar.
+static void drawRow(TFT_eSprite &s, uint8_t st, const char *cur, const char *prev, float p, int top, bool colonOn) {
+  const int n = strlen(cur), gap = glyphGap(st), gh = glyphH(s, st);
+  int wds[8], total = 0;
+  for (int i = 0; i < n; i++) { wds[i] = glyphW(s, st, cur[i]); total += wds[i]; }
+  total += gap * (n - 1);
+  int x = (W - total) / 2 + gPosX;
+  const int sy = top - MASK_Y0;
+  for (int i = 0; i < n; i++) {
+    const char c = cur[i];
+    if (!(c == ':' && !colonOn)) {
+      if (p < 1.0f && prev && prev[i] && prev[i] != c) {
+        const float e = smooth01(p);
+        s.setViewport(x - 2, sy, wds[i] + 16, gh, true);   // italik taşma payı
+        drawGlyph(s, st, prev[i], 2, (int)(-e * gh));
+        drawGlyph(s, st, c, 2, (int)((1 - e) * gh));
+        s.resetViewport();
+      } else {
+        drawGlyph(s, st, c, x, sy);
+      }
+    }
+    x += wds[i] + gap;
+  }
+}
+
+static const char *DAY_TR[7] = {"Paz", "Pzt", "Sal", "Car", "Per", "Cum", "Cmt"};
+
+static void drawAnalog(TFT_eSprite &s, bool valid, const struct tm *t) {
+  const float cx = 120 + gPosX, cy = 108 + (MASK_Y0 - 40) - MASK_Y0, R = 64;
+  for (int r = 0; r < 3; r++) s.drawCircle(cx, cy, R + r, 1);
+  for (int i = 0; i < 60; i++) {
+    const float a = i * 6 * DEG_TO_RAD, sa = sinf(a), ca = -cosf(a);
+    if (i % 5 == 0) {
+      const float r0 = (i % 15 == 0) ? R - 15 : R - 10;
+      thickLine(s, cx + sa * r0, cy + ca * r0, cx + sa * (R - 4), cy + ca * (R - 4), i % 15 == 0 ? 5 : 3);
+    } else {
+      s.fillCircle(cx + sa * (R - 5), cy + ca * (R - 5), 0, 1);
+    }
+  }
+  if (valid) {
+    const float sec = t->tm_sec, mn = t->tm_min + (cfg.seconds ? sec / 60.0f : 0), hr = (t->tm_hour % 12) + mn / 60.0f;
+    const float ah = hr * 30 * DEG_TO_RAD, am = mn * 6 * DEG_TO_RAD;
+    thickLine(s, cx - sinf(ah) * 8, cy + cosf(ah) * 8, cx + sinf(ah) * 36, cy - cosf(ah) * 36, 7);
+    thickLine(s, cx - sinf(am) * 10, cy + cosf(am) * 10, cx + sinf(am) * 54, cy - cosf(am) * 54, 5);
+    if (cfg.seconds) {
+      const float as = sec * 6 * DEG_TO_RAD;
+      thickLine(s, cx - sinf(as) * 14, cy + cosf(as) * 14, cx + sinf(as) * 58, cy - cosf(as) * 58, 2);
+    }
+  }
+  s.fillCircle(cx, cy, 5, 1);
+}
+
+void buildMask(bool valid, const struct tm *t, float p) {
+  const int pad = 6;
+  const int oldY0 = gMaskY0, oldY1 = gMaskY1;
+  memset(gMask, 0, sizeof(gMask));
+  gMaskY0 = H; gMaskY1 = -1; gDateY = H;
+  MASK_Y0 = constrain(40 + cfg.posY, 0, H - MASK_ROWS);
+  gPosX = cfg.posX;
+  const int yo = MASK_Y0 - 40;                    // dikey kayma
+  const bool longStr = strlen(gCurHM) > 5;        // saniyeli
+  if (longStr) { SEG_W = 29; SEG_H = 62; SEG_T = 8; LED_P = 6; }
+  else { SEG_W = 46; SEG_H = 96; SEG_T = 11; LED_P = 9; }
+
+  if (cfg.showClock) {
+    TFT_eSprite spr(&tft);
+    spr.setColorDepth(1);
+    if (spr.createSprite(W, MASK_ROWS)) {
+      spr.fillSprite(0);
+      spr.setTextColor(1);
+      const uint8_t st = cfg.clockStyle;
+      const bool colonOn = !(cfg.blink && valid && (t->tm_sec & 1));
+      char ds[24];
+      if (valid) snprintf(ds, sizeof(ds), "%s %02d.%02d.%04d", DAY_TR[t->tm_wday % 7], t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
+      else strcpy(ds, DEVICE_NAME);
+
+      int dateTop = -1, dateFont = 4;
+      if (st == ST_ANALOG) {
+        drawAnalog(spr, valid, t);
+        if (valid) snprintf(ds, sizeof(ds), "%s %02d.%02d", DAY_TR[t->tm_wday % 7], t->tm_mday, t->tm_mon + 1);
+        dateTop = 180 + yo; dateFont = 2;
+      } else if (st == ST_STACKED) {
+        gClassicFont = 8;
+        char a[3] = {gCurHM[0], gCurHM[1], 0}, b[3] = {gCurHM[3], gCurHM[4], 0};
+        char pa[3] = {gPrevHM[0], gPrevHM[1], 0}, pb[3] = {gPrevHM[3], gPrevHM[4], 0};
+        drawRow(spr, ST_CLASSIC, a, pa, p, 46 + yo, true);
+        drawRow(spr, ST_CLASSIC, b, pb, p, 46 + 78 + yo, true);
+      } else {
+        if (st == ST_CLASSIC) {   // çok genişse 7-segment fonta düş
+          gClassicFont = 8;
+          int total = 0; const int n = strlen(gCurHM);
+          for (int i = 0; i < n; i++) total += glyphW(spr, st, gCurHM[i]);
+          total += glyphGap(st) * (n - 1);
+          if (total > 236) gClassicFont = 7;
+          if (longStr) gClassicFont = 7;
+        }
+        const int gh = glyphH(spr, st);
+        const int top = 96 + yo - gh / 2;
+        drawRow(spr, st, gCurHM, gPrevHM, p, top, colonOn);
+        dateTop = top + gh + (st == ST_LED ? 16 : 12);
+      }
+      if (dateTop > 0) {
+        spr.setTextDatum(TC_DATUM);
+        spr.drawString(ds, W / 2 + gPosX, dateTop - MASK_Y0, dateFont);
+        gDateY = dateTop - 2;
+      }
+
+      memcpy(gMask, spr.getPointer(), sizeof(gMask));   // aynı düzen: satır satır, MSB solda
+      spr.deleteSprite();
+      for (int sy = 0; sy < MASK_ROWS; sy++) {
+        const uint8_t *row = gMask + sy * (W / 8);
+        for (int b = 0; b < W / 8; b++) if (row[b]) {
+          const int y = sy + MASK_Y0;
+          if (y < gMaskY0) gMaskY0 = y;
+          if (y > gMaskY1) gMaskY1 = y;
+          break;
+        }
+      }
+    }
+  }
+
+  int a0 = min(oldY0, gMaskY0) - pad, a1 = max(oldY1, gMaskY1) + pad;
+  dirtyY0 = max(0, a0); dirtyY1 = min(H - 1, a1);
+}
+
+// ---------------------------------------------------------------- arka planlar
+void drawGradientRows(int y0, int y1) {
+  tft.startWrite();
+  for (int y = y0; y <= y1; y++) {
+    float f = y / (float)(H - 1);
+    uint16_t c = be16(tft.color565(12 + 50 * f, 16 + 4 * f, 48 + 50 * f));
+    for (int i = 0; i < W; i++) lineBuf[i] = c;
+    overlayLine(lineBuf, 0, y, W);
+    tft.setAddrWindow(0, y, W, 1);
+    tft.pushPixels(lineBuf, W);
+  }
+  tft.endWrite();
+}
+
+// Alarm: düz renk zemin + ters renk saat
+void drawSolidScreen(uint16_t bg, uint16_t fg) {
+  gForce = true; gForceBE = be16(fg);
+  const uint16_t b = be16(bg);
+  tft.startWrite();
+  for (int y = 0; y < H; y++) {
+    for (int i = 0; i < W; i++) lineBuf[i] = b;
+    overlayLine(lineBuf, 0, y, W);
+    tft.setAddrWindow(0, y, W, 1);
+    tft.pushPixels(lineBuf, W);
+  }
+  tft.endWrite();
+  gForce = false;
+}
+
+bool jpgOut(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bmp) {
+  if (y >= H || y > jpgY1) return false;          // istenen satırlar bitti: çözmeyi durdur
+  if (y + h - 1 < jpgY0) return true;
+  for (int r = 0; r < h; r++) overlayLine(bmp + r * w, x, y + r, w);
+  tft.pushImage(x, y, w, h, bmp);
+  return true;
+}
+
+// GIF dosya geri çağrıları (LittleFS)
+void *gifOpen(const char *fname, int32_t *pSize) {
+  gifFile = LittleFS.open(fname, "r");
+  if (!gifFile) return nullptr;
+  *pSize = gifFile.size();
+  return (void *)&gifFile;
+}
+void gifClose(void *handle) {
+  File *f = static_cast<File *>(handle);
+  if (f) f->close();
+}
+int32_t gifRead(GIFFILE *pFile, uint8_t *pBuf, int32_t iLen) {
+  File *f = static_cast<File *>(pFile->fHandle);
+  int32_t n = iLen;
+  if ((pFile->iSize - pFile->iPos) < iLen) n = pFile->iSize - pFile->iPos - 1;  // kütüphane önerisi
+  if (n <= 0) return 0;
+  n = (int32_t)f->read(pBuf, n);
+  pFile->iPos = f->position();
+  return n;
+}
+int32_t gifSeek(GIFFILE *pFile, int32_t iPosition) {
+  File *f = static_cast<File *>(pFile->fHandle);
+  f->seek(iPosition);
+  pFile->iPos = (int32_t)f->position();
+  return pFile->iPos;
+}
+void gifDraw(GIFDRAW *pDraw) {
+  int iWidth = pDraw->iWidth;
+  if (iWidth + pDraw->iX > W) iWidth = W - pDraw->iX;
+  const int y = pDraw->iY + pDraw->y;
+  if (y >= H || pDraw->iX >= W || iWidth < 1) return;
+  uint16_t *pal = pDraw->pPalette;
+  uint8_t *s = pDraw->pPixels;
+
+  if (pDraw->ucDisposalMethod == 2) {
+    for (int x = 0; x < iWidth; x++) if (s[x] == pDraw->ucTransparent) s[x] = pDraw->ucBackground;
+    pDraw->ucHasTransparency = 0;
+  }
+  if (pDraw->ucHasTransparency) {
+    const uint8_t t = pDraw->ucTransparent;
+    int x = 0;
+    while (x < iWidth) {
+      while (x < iWidth && s[x] == t) x++;
+      int start = x, cnt = 0;
+      while (x < iWidth && s[x] != t) lineBuf[cnt++] = pal[s[x++]];
+      if (cnt) {
+        overlayLine(lineBuf, pDraw->iX + start, y, cnt);
+        tft.setAddrWindow(pDraw->iX + start, y, cnt, 1);
+        tft.pushPixels(lineBuf, cnt);
+      }
+    }
+  } else {
+    for (int x = 0; x < iWidth; x++) lineBuf[x] = pal[s[x]];
+    overlayLine(lineBuf, pDraw->iX, y, iWidth);
+    tft.setAddrWindow(pDraw->iX, y, iWidth, 1);
+    tft.pushPixels(lineBuf, iWidth);
+  }
+}
+
+void closeBackground() {
+  if (gif) { gif->close(); delete gif; gif = nullptr; }
+  bgType = BG_NONE;
+}
+
+void showBackground(const String &name) {
+  closeBackground();
+  shownAt = millis();
+  bgName = "";
+  if (name.length() && fileExists(name)) {
+    String path = "/bg/" + name;
+    if (name.endsWith(".gif")) {
+      gif = new (std::nothrow) AnimatedGIF();
+      if (gif) gif->begin(BIG_ENDIAN_PIXELS);
+      if (gif && gif->open(path.c_str(), gifOpen, gifClose, gifRead, gifSeek, gifDraw)) {
+        bgType = BG_GIF; bgName = name; nextFrameAt = 0;
+        tft.fillScreen(TFT_BLACK);
+        return;
+      }
+      if (gif) { delete gif; gif = nullptr; }
+      Serial.printf("GIF acilamadi, heap=%u\n", ESP.getFreeHeap());
+    } else {
+      jpgY0 = 0; jpgY1 = H - 1;
+      if (TJpgDec.drawFsJpg(0, 0, path.c_str(), LittleFS) == JDR_OK) {
+        bgType = BG_JPG; bgName = name;
+        return;
+      }
+    }
+  }
+  bgType = BG_NONE;
+  drawGradientRows(0, H - 1);
+}
+
+void redrawRows(int y0, int y1) {
+  if (y1 < y0) return;
+  if (bgType == BG_NONE) {
+    drawGradientRows(y0, y1);
+  } else if (bgType == BG_JPG) {
+    jpgY0 = y0; jpgY1 = y1;
+    TJpgDec.drawFsJpg(0, 0, ("/bg/" + bgName).c_str(), LittleFS);
+    jpgY0 = 0; jpgY1 = H - 1;
+  }
+  // GIF: sonraki karede zaten yeniden çiziliyor
+}
+void redrawDirty() { redrawRows(dirtyY0, dirtyY1); }
+
+// Ekranı baştan kur (arka plan + saat)
+void refreshScreen() {
+  buildText();
+  lastKey = -99; lastSec = -1; gMaskY0 = H; gMaskY1 = -1;
+  showBackground(bgName.length() ? bgName : (cfg.current.length() ? cfg.current : (files.empty() ? String("") : files[0].name)));
+}
+
+// ---------------------------------------------------------------- ekranlar
+void drawCenterText(const char *s, int y, int font, uint16_t color) {
+  tft.setTextDatum(TC_DATUM);
+  tft.setTextColor(color);
+  tft.drawString(s, W / 2, y, font);
+}
+
+void drawInfoScreen(const char *title, const char *l1, const char *l2, const char *l3) {
+  gMaskY0 = H; gMaskY1 = -1;  // bilgi ekranında saat yok
+  drawGradientRows(0, H - 1);
+  drawCenterText(title, 50, 4, TFT_WHITE);
+  if (l1) drawCenterText(l1, 105, 4, TFT_CYAN);
+  if (l2) drawCenterText(l2, 145, 2, TFT_LIGHTGREY);
+  if (l3) drawCenterText(l3, 170, 4, TFT_YELLOW);
+  lastKey = -99;
+}
+
+// ---------------------------------------------------------------- açılış animasyonu
+void bootAnimation() {
+  tft.fillScreen(TFT_BLACK);
+  randomSeed(ESP.getChipId() ^ micros());
+  const uint32_t t0 = millis();
+
+  // 1) hiperuzay: merkezden kaçan yıldız çizgileri
+  {
+    const int N = 70;
+    struct Star { float x, y, z; int16_t px, py, qx, qy; } st[N];
+    for (int i = 0; i < N; i++) {
+      st[i].x = random(-1000, 1000) / 1000.0f; st[i].y = random(-1000, 1000) / 1000.0f;
+      st[i].z = random(200, 1000) / 1000.0f; st[i].px = st[i].qx = -1;
+    }
+    for (;;) {
+      const uint32_t e = millis() - t0;
+      if (e >= 1150) break;
+      setBacklight(min<uint32_t>(255, e * 255 / 400));
+      const float speed = 0.004f + 0.05f * (e / 1150.0f) * (e / 1150.0f);
+      tft.startWrite();
+      for (int i = 0; i < N; i++) {
+        Star &s = st[i];
+        if (s.px >= 0) tft.drawLine(s.qx, s.qy, s.px, s.py, TFT_BLACK);
+        const float z0 = s.z;
+        s.z -= speed;
+        if (s.z <= 0.05f) {
+          s.x = random(-1000, 1000) / 1000.0f; s.y = random(-1000, 1000) / 1000.0f; s.z = 1; s.px = -1;
+          continue;
+        }
+        const int x1 = 120 + s.x / s.z * 120, y1 = 120 + s.y / s.z * 120;
+        const int x0 = 120 + s.x / z0 * 120, y0 = 120 + s.y / z0 * 120;
+        if (x1 < -40 || x1 > 280 || y1 < -40 || y1 > 280) { s.z = 1; s.px = -1; continue; }
+        const uint8_t v = 255 * (1 - s.z * 0.7f);
+        tft.drawLine(x0, y0, x1, y1, tft.color565(v * 0.7f, v * 0.85f, v));
+        s.qx = x0; s.qy = y0; s.px = x1; s.py = y1;
+      }
+      tft.endWrite();
+      delay(8);
+    }
+  }
+  // 2) ışık patlaması
+  for (int k = 0; k < 6; k++) {
+    const uint8_t v = 255 - k * 50;
+    tft.fillScreen(tft.color565(v, v, min(255, v + 30)));
+    delay(18);
+  }
+  tft.fillScreen(TFT_BLACK);
+  setBacklight(255);
+
+  // 3) gölgeli dönen küp + synthwave zemin + glitch yazı
+  const int S = 140, SX = (W - S) / 2, SY = 6;
+  TFT_eSprite cube(&tft);
+  cube.setColorDepth(8);
+  const bool haveCube = cube.createSprite(S, S) != nullptr;
+  TFT_eSprite grid(&tft);
+  grid.setColorDepth(4);
+  const int GY = 194, GH = H - GY;
+  const bool haveGrid = grid.createSprite(W, GH) != nullptr;
+  if (haveGrid) {
+    uint16_t pal[16] = {TFT_BLACK, tft.color565(40, 0, 60), tft.color565(255, 40, 200), tft.color565(120, 20, 160),
+                        tft.color565(255, 140, 240), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    grid.createPalette(pal, 16);
+  }
+
+  static const int8_t V[8][3] = {{-1,-1,-1},{1,-1,-1},{1,1,-1},{-1,1,-1},{-1,-1,1},{1,-1,1},{1,1,1},{-1,1,1}};
+  static const uint8_t F[6][4] = {{0,1,2,3},{4,7,6,5},{0,4,5,1},{3,2,6,7},{0,3,7,4},{1,5,6,2}};
+  static const int8_t NRM[6][3] = {{0,0,-1},{0,0,1},{0,-1,0},{0,1,0},{-1,0,0},{1,0,0}};
+  static const int16_t HUE[6] = {190, 285, 320, 200, 250, 165};
+  const float Lx = -0.35f, Ly = -0.55f, Lz = -0.76f;
+
+  const char *word = DEVICE_NAME;
+  tft.setTextDatum(TC_DATUM);
+  const int textY = 154;
+  const uint32_t t1 = millis();
+  const uint32_t T_TOTAL = 3300, T_TEXT = 1300, T_SETTLE = 1900, T_FADE = 2850;
+  bool textFinal = false;
+
+  for (;;) {
+    const uint32_t e = millis() - t1;
+    if (e >= T_TOTAL) break;
+    const float tau = clamp01(e / 1700.0f);
+    if (e > T_FADE) setBacklight(255 - min<uint32_t>(255, (e - T_FADE) * 255 / (T_TOTAL - T_FADE)));
+
+    if (haveCube) {
+      const float sc = 28 * easeOutBack(clamp01(e / 900.0f));
+      const float spin = 1 - easeOutCubic(tau);
+      const float ax = 0.62f + 5.0f * spin, ay = 0.785f + 7.0f * spin, az = 0.0f + 2.0f * spin;
+      const float sx = sinf(ax), cx = cosf(ax), sy = sinf(ay), cy = cosf(ay), sz = sinf(az), cz = cosf(az);
+      auto rot = [&](float x, float y, float z, float &ox, float &oy, float &oz) {
+        float y1 = y * cx - z * sx, z1 = y * sx + z * cx;
+        float x2 = x * cy + z1 * sy, z2 = -x * sy + z1 * cy;
+        ox = x2 * cz - y1 * sz; oy = x2 * sz + y1 * cz; oz = z2;
+      };
+      int16_t px[8], py[8];
+      for (int i = 0; i < 8; i++) {
+        float x, y, z; rot(V[i][0], V[i][1], V[i][2], x, y, z);
+        const float p = 3.2f / (z + 4.2f);
+        px[i] = S / 2 + x * sc * p * 1.5f;
+        py[i] = S / 2 + y * sc * p * 1.5f;
+      }
+      cube.fillSprite(TFT_BLACK);
+      // arkadaki hale
+      const float pulse = 0.5f + 0.5f * sinf(e * 0.006f);
+      for (int r = 3; r >= 1; r--) cube.drawCircle(S / 2, S / 2, sc * 2.0f + r * 3, hsv565(260 + e * 0.05f, 0.8f, 0.15f * r * pulse));
+      for (int f = 0; f < 6; f++) {
+        float nx, ny, nz; rot(NRM[f][0], NRM[f][1], NRM[f][2], nx, ny, nz);
+        if (nz >= 0) continue;
+        float lam = nx * Lx + ny * Ly + nz * Lz; if (lam < 0) lam = 0;
+        const uint16_t col = hsv565(HUE[f] + e * 0.04f, 0.75f, 0.22f + 0.78f * lam);
+        const uint8_t *q = F[f];
+        cube.fillTriangle(px[q[0]], py[q[0]], px[q[1]], py[q[1]], px[q[2]], py[q[2]], col);
+        cube.fillTriangle(px[q[0]], py[q[0]], px[q[2]], py[q[2]], px[q[3]], py[q[3]], col);
+        const uint16_t ec = hsv565(HUE[f] + e * 0.04f, 0.35f, 1.0f);
+        for (int k = 0; k < 4; k++) cube.drawLine(px[q[k]], py[q[k]], px[q[(k + 1) & 3]], py[q[(k + 1) & 3]], ec);
+      }
+      cube.pushSprite(SX, SY);
+    }
+
+    if (haveGrid) {
+      grid.fillSprite(0);
+      grid.drawFastHLine(0, 0, W, 2);
+      for (int i = -8; i <= 8; i++) grid.drawLine(120 + i * 8, 0, 120 + i * 60, GH, 3);
+      const float scroll = fmodf(e * 0.0018f, 1.0f);
+      for (int k = 0; k < 7; k++) {
+        const float d = (k + scroll) / 7.0f;
+        const int y = (int)(d * d * GH);
+        grid.drawFastHLine(0, y, W, d > 0.5f ? 4 : 2);
+      }
+      grid.pushSprite(0, GY);
+    }
+
+    // glitch yazı
+    if (e > T_TEXT && !textFinal) {
+      tft.fillRect(0, textY - 4, W, 38, TFT_BLACK);
+      if (e < T_SETTLE) {
+        const int jx = random(-7, 8), jy = random(-2, 3);
+        tft.setTextColor(tft.color565(255, 40, 200)); tft.drawString(word, W / 2 + jx - 3, textY + jy, 4);
+        tft.setTextColor(tft.color565(40, 230, 255)); tft.drawString(word, W / 2 + jx + 3, textY + jy, 4);
+        if (random(3)) { tft.setTextColor(TFT_WHITE); tft.drawString(word, W / 2 + jx, textY + jy, 4); }
+        if (random(2)) tft.fillRect(random(30, 180), textY + random(0, 26), random(20, 60), 2, TFT_BLACK);
+      } else {
+        // son hal: harf harf renk geçişi + alt çizgi
+        const int ww = tft.textWidth(word, 4);
+        int x = (W - ww) / 2;
+        tft.setTextDatum(TL_DATUM);
+        for (int i = 0; word[i]; i++) {
+          char c[2] = {word[i], 0};
+          tft.setTextColor(hsv565(180 + i * 18, 0.65f, 1.0f));
+          tft.drawString(c, x, textY, 4);
+          x += tft.textWidth(c, 4);
+        }
+        tft.setTextDatum(TC_DATUM);
+        textFinal = true;
+      }
+    }
+    if (textFinal) {
+      const int ww = tft.textWidth(word, 4) + 20;
+      const int len = min<int>(ww, (e - T_SETTLE) * ww / 300);
+      const int x0 = (W - ww) / 2;
+      for (int i = 0; i < len; i += 2) tft.drawFastHLine(x0 + i, textY + 29, 2, hsv565(180 + i * 1.2f, 0.7f, 1.0f));
+    }
+    delay(4);
+  }
+  if (haveCube) cube.deleteSprite();
+  if (haveGrid) grid.deleteSprite();
+  setBacklight(0);
+  tft.fillScreen(TFT_BLACK);
+}
+
+// ---------------------------------------------------------------- animasyonlar (bağlanma, kopyalama)
+enum AnimKind { AN_NONE, AN_CONNECT, AN_COPYDEMO };
+uint8_t anim = AN_NONE;
+uint32_t animT0 = 0, animNext = 0;
+String animText;
+TFT_eSprite *aspr = nullptr;
+bool animHadGif = false;
+
+void animCleanup() {
+  if (aspr) { aspr->deleteSprite(); delete aspr; aspr = nullptr; }
+  anim = AN_NONE;
+}
+
+// --- bağlanma: radar paneli ---
+#define CP_S 180
+#define CP_X 30
+#define CP_Y 20
+void connectFrame(uint32_t e) {
+  TFT_eSprite &s = *aspr;
+  const int c = CP_S / 2;
+  float R = 86 * easeOutBack(clamp01(e / 380.0f));
+  if (R < 1) R = 1;
+  if (R > 88) R = 88;
+  s.fillSprite(0);
+  s.fillCircle(c, c, R, 1);
+  const bool done = e > 1750;
+  // radar halkaları + tarama
+  if (e > 250 && !done) {
+    for (int k = 0; k < 3; k++) {
+      const float ph = fmodf((e - 250) + k * 400, 1200) / 1200.0f;
+      const int r = 10 + ph * (R - 14);
+      const int idx = 8 - (int)(ph * 6);
+      s.drawCircle(c, c, r, idx);
+      s.drawCircle(c, c, r + 1, max(2, idx - 1));
+    }
+    const float a = e * 0.0065f;
+    for (int j = 5; j >= 0; j--) {
+      const float aj = a - j * 0.09f;
+      s.drawLine(c, c, c + cosf(aj) * (R - 6), c + sinf(aj) * (R - 6), 8 - j);
+    }
+  }
+  // Wi-Fi simgesi
+  const int iy = done ? c - 18 : c + 14;
+  for (int k = 0; k < 3; k++) {
+    const float rr = 16 + k * 14;
+    const bool lit = done || e > 450 + k * 230;
+    const uint8_t col = done ? 10 : (lit ? 9 : 12);
+    for (float an = -2.36f; an <= -0.78f; an += 0.09f) s.fillCircle(c + cosf(an) * rr, iy + sinf(an) * rr, 2, col);
+  }
+  s.fillCircle(c, iy, 5, done ? 10 : 9);
+  // kenar ışığı
+  const uint8_t edge = done ? 10 : 15;
+  s.drawCircle(c, c, R, edge);
+  s.drawCircle(c, c, R - 1, edge);
+  if (done) {
+    s.setTextDatum(TC_DATUM);
+    s.setTextColor(9);
+    s.drawString("BAGLANDI", c, c + 14, 4);
+    const int nShow = min<int>(animText.length(), (e - 1850) / 35);
+    if (nShow > 0) { s.setTextColor(13); s.drawString(animText.substring(0, nShow), c, c + 44, 2); }
+  }
+  s.pushSprite(CP_X, CP_Y, 0);
+}
+
+extern bool alarmRinging;
+void startConnectAnim(const String &who) {
+  if (anim != AN_NONE || portalMode || alarmRinging) return;
+  animHadGif = bgType == BG_GIF;
+  if (animHadGif) closeBackground();              // GIF belleğini boşalt
+  aspr = new (std::nothrow) TFT_eSprite(&tft);
+  if (!aspr) return;
+  aspr->setColorDepth(4);
+  if (!aspr->createSprite(CP_S, CP_S)) { delete aspr; aspr = nullptr; if (animHadGif) refreshScreen(); return; }
+  uint16_t pal[16];
+  pal[0] = 0xF81F;                                     // saydam
+  pal[1] = tft.color565(6, 10, 26);                    // panel
+  for (int i = 2; i <= 8; i++) { const float f = (i - 2) / 6.0f; pal[i] = tft.color565(0, 40 + 215 * f, 70 + 185 * f); }
+  pal[9] = TFT_WHITE;
+  pal[10] = tft.color565(60, 255, 150);
+  pal[11] = tft.color565(255, 60, 200);
+  pal[12] = tft.color565(50, 60, 85);
+  pal[13] = tft.color565(190, 205, 230);
+  pal[14] = tft.color565(20, 60, 140);
+  pal[15] = tft.color565(80, 200, 255);
+  aspr->createPalette(pal, 16);
+  animText = who;
+  anim = AN_CONNECT;
+  animT0 = millis(); animNext = 0;
+}
+
+// --- Win98 kopyalama penceresi ---
+#define WX 6
+#define WY 34
+#define WW 228
+#define WH 160
+#define C_FACE 0xC618
+#define C_SHAD 0x8410
+#define C_NAVY 0x0010
+struct CopyUI {
+  bool active = false;
+  uint32_t total = 0, done = 0, t0 = 0, lastDraw = 0;
+  int lastBlocks = -1;
+  String name;
+  TFT_eSprite *paper = nullptr;
+  bool hadGif = false;
+} cp;
+
+static void bevel(int x, int y, int w, int h, bool raised) {
+  const uint16_t tl1 = raised ? TFT_WHITE : C_SHAD, br1 = raised ? TFT_BLACK : TFT_WHITE;
+  const uint16_t tl2 = raised ? C_FACE : TFT_BLACK, br2 = raised ? C_SHAD : C_FACE;
+  tft.drawFastHLine(x, y, w, tl1); tft.drawFastVLine(x, y, h, tl1);
+  tft.drawFastHLine(x, y + h - 1, w, br1); tft.drawFastVLine(x + w - 1, y, h, br1);
+  tft.drawFastHLine(x + 1, y + 1, w - 2, tl2); tft.drawFastVLine(x + 1, y + 1, h - 2, tl2);
+  tft.drawFastHLine(x + 1, y + h - 2, w - 2, br2); tft.drawFastVLine(x + w - 2, y + 1, h - 2, br2);
+}
+static void drawFolder(int x, int y, bool open) {
+  const uint16_t yel = tft.color565(255, 210, 60), dark = tft.color565(150, 110, 0), lite = tft.color565(255, 235, 140);
+  tft.fillRect(x + 1, y, 13, 5, yel); tft.drawRect(x, y, 15, 6, dark);
+  tft.fillRect(x, y + 4, 34, 24, yel); tft.drawRect(x, y + 4, 34, 24, dark);
+  if (open) {
+    tft.fillRect(x + 6, y - 2, 18, 14, TFT_WHITE); tft.drawRect(x + 6, y - 2, 18, 14, C_SHAD);
+    tft.fillTriangle(x + 4, y + 10, x + 38, y + 10, x + 34, y + 28, lite);
+    tft.fillTriangle(x + 4, y + 10, x + 34, y + 28, x, y + 28, lite);
+    tft.drawLine(x + 4, y + 10, x + 38, y + 10, dark); tft.drawLine(x + 38, y + 10, x + 34, y + 28, dark);
+  }
+}
+static void titleBar(const char *text, bool error) {
+  const int tx = WX + 3, ty = WY + 3, tw = WW - 6, th = 18;
+  for (int i = 0; i < tw; i++) {
+    const float f = i / (float)tw;
+    const uint16_t c = error ? tft.color565(128 + 80 * f, 0, 0) : tft.color565(16 * f, 132 * f, 128 + 80 * f);
+    tft.drawFastVLine(tx + i, ty, th, c);
+  }
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_WHITE);
+  tft.drawString(text, tx + 5, ty + 1, 2);
+  const int bx = tx + tw - 18, by = ty + 2;
+  tft.fillRect(bx, by, 16, 14, C_FACE); bevel(bx, by, 16, 14, true);
+  tft.drawLine(bx + 4, by + 3, bx + 10, by + 9, TFT_BLACK); tft.drawLine(bx + 5, by + 3, bx + 11, by + 9, TFT_BLACK);
+  tft.drawLine(bx + 10, by + 3, bx + 4, by + 9, TFT_BLACK); tft.drawLine(bx + 11, by + 3, bx + 5, by + 9, TFT_BLACK);
+}
+static void winZoom(bool opening) {
+  for (int k = 1; k <= 7; k++) {
+    const float f = opening ? k / 7.0f : 1 - k / 7.0f;
+    const int w = 20 + (WW - 20) * f, h = 12 + (WH - 12) * f;
+    const int x = W / 2 - w / 2, y = WY + WH / 2 - h / 2;
+    tft.drawRect(x, y, w, h, C_NAVY); tft.drawRect(x + 1, y + 1, w - 2, h - 2, C_NAVY);
+    delay(16);
+  }
+}
+#define PB_X (WX + 12)
+#define PB_Y (WY + 108)
+#define PB_W (WW - 24)
+#define PB_H 18
+#define PP_X (WX + 54)
+#define PP_Y (WY + 24)
+#define PP_W (WW - 108)
+#define PP_H 46
+
+void copyBegin(const String &name, uint32_t total) {
+  if (cp.active) return;
+  if (anim == AN_CONNECT) { animCleanup(); }
+  cp = CopyUI();
+  cp.active = true; cp.total = total; cp.name = name; cp.t0 = millis();
+  cp.hadGif = bgType == BG_GIF;
+  if (cp.hadGif) closeBackground();
+  winZoom(true);
+  tft.fillRect(WX, WY, WW, WH, C_FACE);
+  bevel(WX, WY, WW, WH, true);
+  titleBar("Kopyalaniyor...", false);
+  drawFolder(WX + 14, WY + 36, true);
+  drawFolder(WX + WW - 14 - 36, WY + 36, false);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_BLACK);
+  tft.drawString(name.length() > 26 ? name.substring(0, 26) : name, WX + 12, WY + 74, 2);
+  tft.setTextColor(tft.color565(60, 60, 60));
+  tft.drawString("telefon  ->  magicube", WX + 12, WY + 90, 2);
+  tft.fillRect(PB_X, PB_Y, PB_W, PB_H, C_FACE);
+  bevel(PB_X, PB_Y, PB_W, PB_H, false);
+  cp.paper = new (std::nothrow) TFT_eSprite(&tft);
+  if (cp.paper) {
+    cp.paper->setColorDepth(4);
+    if (cp.paper->createSprite(PP_W, PP_H)) {
+      uint16_t pal[16] = {C_FACE, TFT_WHITE, TFT_BLACK, C_SHAD, tft.color565(150, 170, 220), C_NAVY, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+      cp.paper->createPalette(pal, 16);
+    } else { delete cp.paper; cp.paper = nullptr; }
+  }
+}
+
+void copyFrame(bool force) {
+  if (!cp.active) return;
+  const uint32_t now = millis();
+  if (!force && now - cp.lastDraw < 45) return;
+  cp.lastDraw = now;
+  // uçan kağıtlar
+  if (cp.paper) {
+    TFT_eSprite &s = *cp.paper;
+    s.fillSprite(0);
+    for (int k = 0; k < 2; k++) {
+      const float ph = fmodf((now - cp.t0) / 1100.0f + k * 0.5f, 1.0f);
+      const int cx = 6 + ph * (PP_W - 12);
+      const int py = 30 - sinf(ph * PI) * 28;
+      const int w = max(2, (int)(11 * fabsf(cosf(ph * PI * 2.5f))));
+      s.fillRect(cx - w / 2, py, w, 14, 1);
+      s.drawRect(cx - w / 2, py, w, 14, 3);
+      if (w > 6) for (int l = 0; l < 3; l++) s.drawFastHLine(cx - w / 2 + 2, py + 4 + l * 3, w - 4, 4);
+    }
+    s.pushSprite(PP_X, PP_Y);
+  }
+  // ilerleme çubuğu (Win98 mavi blokları)
+  const int innerX = PB_X + 3, innerW = PB_W - 6, innerY = PB_Y + 3, innerH = PB_H - 6;
+  const int nb = innerW / 10;
+  if (cp.total > 0) {
+    const int filled = min<int>(nb, (uint64_t)cp.done * nb / cp.total);
+    for (int b = max(0, cp.lastBlocks); b < filled; b++) tft.fillRect(innerX + b * 10, innerY, 8, innerH, C_NAVY);
+    cp.lastBlocks = filled;
+  } else {
+    const int pos = ((now - cp.t0) / 90) % (nb + 4);
+    tft.fillRect(innerX, innerY, innerW, innerH, C_FACE);
+    for (int b = pos - 3; b <= pos; b++) if (b >= 0 && b < nb) tft.fillRect(innerX + b * 10, innerY, 8, innerH, C_NAVY);
+  }
+  // durum yazısı
+  char st[48];
+  const uint32_t el = now - cp.t0;
+  if (cp.total > 0) {
+    const int pct = min<uint32_t>(100, (uint64_t)cp.done * 100 / cp.total);
+    int left = -1;
+    if (cp.done > 1024 && el > 300) left = (int)((uint64_t)(cp.total - min(cp.done, cp.total)) * el / cp.done / 1000);
+    if (left >= 0) snprintf(st, sizeof(st), "%%%d   %u/%u KB   %d sn", pct, (unsigned)(cp.done / 1024), (unsigned)(cp.total / 1024), left);
+    else snprintf(st, sizeof(st), "%%%d   %u/%u KB", pct, (unsigned)(cp.done / 1024), (unsigned)(cp.total / 1024));
+  } else {
+    snprintf(st, sizeof(st), "%u KB", (unsigned)(cp.done / 1024));
+  }
+  tft.fillRect(WX + 10, WY + 132, WW - 20, 18, C_FACE);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_BLACK);
+  tft.drawString(st, WX + 12, WY + 134, 2);
+}
+
+void copyFinish(bool ok) {
+  if (!cp.active) return;
+  if (ok) {
+    if (cp.total) cp.done = cp.total;
+    copyFrame(true);
+    tft.fillRect(WX + 10, WY + 132, WW - 20, 18, C_FACE);
+    tft.setTextColor(TFT_BLACK);
+    tft.drawString("Tamamlandi", WX + 12, WY + 134, 2);
+    delay(350);
+  } else {
+    titleBar("Hata", true);
+    tft.fillRect(WX + 10, WY + 132, WW - 20, 18, C_FACE);
+    tft.setTextColor(TFT_RED);
+    tft.drawString("Kopyalanamadi (yer?)", WX + 12, WY + 134, 2);
+    delay(1200);
+  }
+  if (cp.paper) { cp.paper->deleteSprite(); delete cp.paper; cp.paper = nullptr; }
+  winZoom(false);
+  cp.active = false;
+}
+
+void startCopyDemo() {
+  if (anim != AN_NONE || cp.active) return;
+  copyBegin("demo_resim.jpg", 48 * 1024);
+  anim = AN_COPYDEMO;
+  animT0 = millis();
+}
+
+void makeHM(bool valid, const struct tm *t, char *out);
+// ---------------------------------------------------------------- alarm
+bool alarmRinging = false;
+uint32_t alarmEnd = 0, alarmFlip = 0;
+bool flashWhite = true;
+long lastAlarmKey = -1, alarmSec = -1;
+
+void alarmStart(const String &label) {
+  if (cp.active) return;
+  if (anim == AN_CONNECT) animCleanup();
+  if (anim == AN_COPYDEMO) { anim = AN_NONE; cp.active = false; }
+  closeBackground();
+  alarmRinging = true;
+  alarmEnd = millis() + cfg.alarmDur * 1000UL;
+  alarmFlip = 0; alarmSec = -1;
+  previewVal = 100; previewUntil = alarmEnd;
+  applyBrightness();
+  gTextOverride = label.length() ? label : String("ALARM");
+  buildText();
+}
+void alarmStop() {
+  if (!alarmRinging) return;
+  alarmRinging = false;
+  previewUntil = 0;
+  gTextOverride = "";
+  applyBrightness();
+  refreshScreen();
+}
+void alarmStep() {
+  if (millis() >= alarmEnd) { alarmStop(); return; }
+  time_t now = time(nullptr);
+  if ((long)now != alarmSec) {
+    alarmSec = now;
+    struct tm tmv; localtime_r(&now, &tmv);
+    const bool valid = now > 1700000000;
+    makeHM(valid, &tmv, gCurHM);
+    strcpy(gPrevHM, gCurHM);
+    buildMask(valid, &tmv, 1.0f);
+  }
+  if (millis() < alarmFlip) return;
+  alarmFlip = millis() + cfg.alarmFlashMs;
+  flashWhite = !flashWhite;
+  if (flashWhite) drawSolidScreen(TFT_WHITE, TFT_BLACK);
+  else drawSolidScreen(TFT_BLACK, TFT_WHITE);
+}
+void checkAlarms() {
+  time_t now = time(nullptr);
+  if (now < 1700000000 || alarms.empty()) return;
+  struct tm t; localtime_r(&now, &t);
+  const long key = (long)t.tm_yday * 1440 + t.tm_hour * 60 + t.tm_min;
+  if (key == lastAlarmKey) return;
+  const bool firstCheck = lastAlarmKey < 0;
+  lastAlarmKey = key;
+  if (firstCheck && t.tm_sec > 5) return;          // açılışta geçmiş dakikayı çalma
+  for (auto &a : alarms) {
+    if (!a.on || a.h != t.tm_hour || a.m != t.tm_min) continue;
+    if (a.days && !(a.days & (1 << t.tm_wday))) continue;
+    if (!a.days) { a.on = false; saveAt = millis() + 500; }
+    alarmStart(a.label);
+    break;
+  }
+}
+
+void animStep() {
+  const uint32_t e = millis() - animT0;
+  if (anim == AN_CONNECT) {
+    if (e >= 3300) {
+      animCleanup();
+      refreshScreen();
+      return;
+    }
+    if (millis() < animNext) return;
+    animNext = millis() + 25;
+    connectFrame(e);
+  } else if (anim == AN_COPYDEMO) {
+    if (e >= 2800) {
+      copyFinish(true);
+      anim = AN_NONE;
+      refreshScreen();
+      return;
+    }
+    cp.done = min<uint32_t>(cp.total, (uint64_t)cp.total * e / 2600);
+    copyFrame(false);
+  }
+}
+
+// ---------------------------------------------------------------- HTTP API
+void sendJson(int code, JsonDocument &doc) {
+  String out;
+  serializeJson(doc, out);
+  server.send(code, "application/json", out);
+}
+void sendOk(bool ok, const char *msg = nullptr) {
+  JsonDocument doc;
+  doc["ok"] = ok;
+  if (msg) doc["msg"] = msg;
+  sendJson(ok ? 200 : 400, doc);
+}
+
+void handleInfo() {
+  JsonDocument doc;
+  doc["name"] = DEVICE_NAME;
+  doc["fw"] = FW_VERSION;
+  doc["w"] = W;
+  doc["h"] = H;
+  FSInfo fi; LittleFS.info(fi);
+  doc["fsTotal"] = fi.totalBytes;
+  doc["fsUsed"] = fi.usedBytes;
+  doc["heap"] = ESP.getFreeHeap();
+  doc["maxBlock"] = ESP.getMaxFreeBlockSize();
+  doc["safeMode"] = safeMode;
+  doc["night"] = isNight();
+  doc["ringing"] = alarmRinging;
+  doc["ip"] = WiFi.localIP().toString();
+  doc["current"] = bgName;
+  time_t now = time(nullptr);
+  doc["time"] = (uint32_t)now;
+  JsonArray a = doc["files"].to<JsonArray>();
+  for (auto &f : files) { JsonObject o = a.add<JsonObject>(); o["name"] = f.name; o["size"] = f.size; }
+  settingsToJson(doc["settings"].to<JsonObject>());
+  sendJson(200, doc);
+}
+
+void handleSettings() {
+  JsonDocument doc;
+  if (deserializeJson(doc, server.arg("plain"))) { sendOk(false, "bad json"); return; }
+  const uint8_t oldRot = cfg.rotation; const bool oldInv = cfg.invert; const bool oldMir = cfg.mirror; const String oldTz = cfg.tz;
+  settingsFromJson(doc.as<JsonObjectConst>());
+  saveSettings();
+  applyColors();
+  previewUntil = 0;
+  applyBrightness();
+  if (cfg.tz != oldTz) { setenv("TZ", cfg.tz.c_str(), 1); tzset(); }
+  if (cfg.invert != oldInv) tft.invertDisplay(cfg.invert);
+  if (cfg.rotation != oldRot || cfg.mirror != oldMir) applyOrientation();
+  if (anim == AN_CONNECT) animCleanup();
+  if (!alarmRinging) refreshScreen();
+  handleInfo();
+}
+
+// /api/brightness?v=0..100[&night=1]  -> değeri 3 sn önizler ve kaydeder
+void handleBrightness() {
+  if (!server.hasArg("v")) { sendOk(false, "v?"); return; }
+  const uint8_t v = constrain(server.arg("v").toInt(), 0, 100);
+  if (server.arg("night") == "1") cfg.nightBri = v; else cfg.brightness = v;
+  previewVal = v; previewUntil = millis() + 3000;
+  applyBrightness();
+  saveAt = millis() + 2000;
+  sendOk(true);
+}
+
+void handleShow() {
+  String n = sanitizeName(server.arg("name"));
+  if (!n.length() || !fileExists(n)) { sendOk(false, "not found"); return; }
+  cfg.current = n;
+  saveSettings();
+  if (anim == AN_CONNECT) animCleanup();
+  bgName = n;
+  refreshScreen();
+  sendOk(true);
+}
+
+void handleDelete() {
+  String n = sanitizeName(server.arg("name"));
+  if (!n.length() || !fileExists(n)) { sendOk(false, "not found"); return; }
+  const bool wasShown = (bgName == n);
+  if (wasShown) closeBackground();
+  LittleFS.remove("/bg/" + n);
+  refreshFiles();
+  if (cfg.current == n) { cfg.current = ""; saveSettings(); }
+  if (wasShown) { bgName = files.empty() ? String("") : files[0].name; refreshScreen(); }
+  sendOk(true);
+}
+
+String copyRestore;
+void handleUploadStream() {
+  HTTPUpload &up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    uploadName = sanitizeName(up.filename);
+    uploadOk = uploadName.length() > 0;
+    if (uploadOk) {
+      alarmStop();
+      copyRestore = bgName;
+      if (bgName == uploadName) closeBackground();
+      if (anim == AN_COPYDEMO) { anim = AN_NONE; cp.active = false; }
+      copyBegin(uploadName, server.arg("size").toInt());
+      uploadFile = LittleFS.open("/bg/_up.tmp", "w");
+      if (!uploadFile) uploadOk = false;
+    }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (uploadOk && uploadFile && uploadFile.write(up.buf, up.currentSize) != up.currentSize) uploadOk = false;
+    cp.done += up.currentSize;
+    copyFrame(false);
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (uploadFile) uploadFile.close();
+    if (uploadOk) {
+      LittleFS.remove("/bg/" + uploadName);
+      uploadOk = LittleFS.rename("/bg/_up.tmp", "/bg/" + uploadName);
+    }
+    if (!uploadOk) LittleFS.remove("/bg/_up.tmp");
+    refreshFiles();
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (uploadFile) uploadFile.close();
+    LittleFS.remove("/bg/_up.tmp");
+    uploadOk = false;
+  }
+}
+void handleUploadDone() {
+  copyFinish(uploadOk);
+  if (!uploadOk) {
+    sendOk(false, "upload failed (name or space)");
+    bgName = copyRestore; refreshScreen();
+    return;
+  }
+  if (server.arg("show") == "1" || copyRestore == "" || copyRestore == uploadName) {
+    cfg.current = uploadName;
+    saveSettings();
+    bgName = uploadName;
+  } else {
+    bgName = copyRestore;
+  }
+  refreshScreen();
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["name"] = uploadName;
+  sendJson(200, doc);
+}
+
+// /api/hello?name=Telefon  -> bağlanma animasyonu
+void handleHello() {
+  String n = server.arg("name");
+  String clean;
+  for (size_t i = 0; i < n.length() && clean.length() < 22; i++) {
+    const char c = n[i];
+    if (c >= 32 && c < 127) clean += c;
+  }
+  if (!clean.length()) clean = "telefon";
+  sendOk(true);
+  startConnectAnim(clean);
+}
+void handleAlarmStop() { alarmStop(); sendOk(true); }
+void handleAlarmTest() { sendOk(true); alarmStart(server.hasArg("label") ? server.arg("label") : String("TEST")); }
+
+// /api/anim?n=connect|copy|boot  -> animasyon önizleme
+void handleAnim() {
+  const String n = server.arg("n");
+  sendOk(true);
+  if (n == "connect") startConnectAnim("onizleme");
+  else if (n == "copy") startCopyDemo();
+  else if (n == "boot") {
+    if (anim == AN_CONNECT) animCleanup();
+    if (anim != AN_NONE || cp.active) return;
+    closeBackground();
+    bootAnimation();
+    applyBrightness();
+    refreshScreen();
+  }
+}
+
+void handleWifiReset() {
+  sendOk(true);
+  delay(300);
+  WiFi.persistent(true);
+  WiFi.disconnect(true);
+  ESP.eraseConfig();
+  ESP.restart();
+}
+void handleReboot() {
+  sendOk(true);
+  delay(300);
+  ESP.restart();
+}
+void handleRoot() {
+  String s = F("<!doctype html><meta name=viewport content='width=device-width'>"
+               "<body style='font-family:sans-serif;background:#111;color:#eee;padding:20px'>"
+               "<h2>magicube</h2><p>Firmware ");
+  s += FW_VERSION;
+  s += F("</p><p>Telefon uygulamasiyla kontrol edin.</p>"
+         "<p><a style='color:#6cf' href='/api/info'>/api/info</a> &middot; "
+         "<a style='color:#6cf' href='/update'>Firmware guncelle</a></p></body>");
+  server.send(200, "text/html", s);
+}
+
+void startServices() {
+  setenv("TZ", cfg.tz.c_str(), 1);
+  tzset();
+  configTime(cfg.tz.c_str(), "pool.ntp.org", "time.google.com");
+
+  if (MDNS.begin(DEVICE_NAME)) {
+    MDNS.addService("http", "tcp", 80);
+    MDNS.addService(DEVICE_NAME, "tcp", 80);
+    MDNS.addServiceTxt(DEVICE_NAME, "tcp", "fw", FW_VERSION);
+  }
+
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/api/info", HTTP_GET, handleInfo);
+  server.on("/api/settings", HTTP_POST, handleSettings);
+  server.on("/api/brightness", HTTP_POST, handleBrightness);
+  server.on("/api/show", HTTP_POST, handleShow);
+  server.on("/api/delete", HTTP_POST, handleDelete);
+  server.on("/api/upload", HTTP_POST, handleUploadDone, handleUploadStream);
+  server.on("/api/hello", HTTP_POST, handleHello);
+  server.on("/api/anim", HTTP_POST, handleAnim);
+  server.on("/api/alarm/stop", HTTP_POST, handleAlarmStop);
+  server.on("/api/alarm/test", HTTP_POST, handleAlarmTest);
+  server.on("/api/wifi_reset", HTTP_POST, handleWifiReset);
+  server.on("/api/reboot", HTTP_POST, handleReboot);
+  server.serveStatic("/bg/", LittleFS, "/bg/");   // uygulama küçük resimleri için
+  server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
+  updater.setup(&server, "/update");
+  server.begin();
+  servicesUp = true;
+
+  String ip = WiFi.localIP().toString();
+  applyBrightness();
+  drawInfoScreen(safeMode ? "GUVENLI MOD" : "Wi-Fi OK", ip.c_str(), safeMode ? "/update ile yeniden yukle" : "uygulamada bu adresi kullan", "magicube.local");
+  ipScreenUntil = millis() + 4000;
+}
+
+// ---------------------------------------------------------------- döngü işleri
+static bool needsSecondTick() {
+  if (!cfg.showClock) return false;
+  if (cfg.colorMode == CM_RAINBOW) return true;
+  if (cfg.showSec && cfg.clockStyle != ST_ANALOG && cfg.clockStyle != ST_STACKED) return true;
+  if (cfg.clockStyle == ST_ANALOG) return cfg.seconds;
+  if (cfg.clockStyle == ST_STACKED) return false;
+  return cfg.blink;
+}
+
+void makeHM(bool valid, const struct tm *t, char *out) {
+  if (valid) {
+    const int hh = cfg.h24 ? t->tm_hour : ((t->tm_hour + 11) % 12 + 1);
+    if (cfg.showSec && cfg.clockStyle != ST_ANALOG && cfg.clockStyle != ST_STACKED)
+      snprintf(out, 12, "%02d:%02d:%02d", hh, t->tm_min, t->tm_sec);
+    else
+      snprintf(out, 12, "%02d:%02d", hh, t->tm_min);
+  } else {
+    strcpy(out, "--:--");
+  }
+}
+
+void runTransition(bool valid, const struct tm *t) {
+  if (bgType == BG_GIF || cfg.clockStyle == ST_ANALOG) return;
+  if (cfg.clockAnim == CA_SLIDE) {
+    for (int k = 1; k <= 6; k++) {
+      buildMask(valid, t, k / 7.0f);
+      redrawDirty();
+      yield();
+    }
+  } else if (cfg.clockAnim == CA_GLITCH) {
+    buildMask(valid, t, 1.0f);
+    gGlitch = true;
+    for (int k = 0; k < 5; k++) {
+      int y = 0;
+      while (y < MASK_ROWS) {
+        const int band = random(3, 14);
+        const int8_t off = random(4) == 0 ? 0 : random(-12, 13);
+        for (int i = 0; i < band && y < MASK_ROWS; i++) gOffX[y++] = off;
+      }
+      dirtyY0 = max(0, gMaskY0 - 6); dirtyY1 = min(H - 1, gMaskY1 + 6);
+      redrawDirty();
+      delay(30);
+    }
+    gGlitch = false;
+    dirtyY0 = max(0, gMaskY0 - 6); dirtyY1 = min(H - 1, gMaskY1 + 6);
+  }
+}
+
+void clockTick() {
+  time_t now = time(nullptr);
+  const bool valid = now > 1700000000;
+  struct tm tmv;
+  localtime_r(&now, &tmv);
+  const long key = valid ? (long)tmv.tm_yday * 1440 + tmv.tm_hour * 60 + tmv.tm_min : -2;
+  const bool first = (lastKey == -99);
+  const bool minuteChanged = key != lastKey;
+  const bool secTick = needsSecondTick() && valid && (long)now != lastSec;
+  if (!minuteChanged && !secTick) return;
+  lastSec = now;
+
+  if (cfg.colorMode == CM_RAINBOW) { gHue = fmodf(gHue + 6, 360); updateRainbow(); }
+
+  if (minuteChanged) {
+    lastKey = key;
+    strcpy(gPrevHM, gCurHM);
+    makeHM(valid, &tmv, gCurHM);
+    if (!first && valid && strcmp(gPrevHM, gCurHM) != 0 && cfg.showClock) runTransition(valid, &tmv);
+  } else {
+    makeHM(valid, &tmv, gCurHM);
+  }
+  buildMask(valid, &tmv, 1.0f);
+  if (first) { dirtyY0 = 0; dirtyY1 = H - 1; }
+  redrawDirty();
+}
+
+void playTick() {
+  if (bgType != BG_GIF || !gif || millis() < nextFrameAt) return;
+  int d = 0;
+  tft.startWrite();
+  int r = gif->playFrame(false, &d);
+  tft.endWrite();
+  if (r < 0) { closeBackground(); showBackground(""); return; }
+  if (r == 0) gif->reset();
+  nextFrameAt = millis() + (d > 0 ? d : 100);
+}
+
+void slideTick() {
+  if (cfg.slideSec == 0 || files.size() < 2) return;
+  if (millis() - shownAt < cfg.slideSec * 1000UL) return;
+  size_t idx = 0;
+  for (size_t i = 0; i < files.size(); i++) if (files[i].name == bgName) { idx = (i + 1) % files.size(); break; }
+  bgName = files[idx].name;
+  refreshScreen();
+}
+
+// ---------------------------------------------------------------- setup / loop
+void checkCrashLoop() {
+  RtcBoot rb;
+  ESP.rtcUserMemoryRead(0, (uint32_t *)&rb, sizeof(rb));
+  if (rb.magic != RTC_MAGIC) { rb.magic = RTC_MAGIC; rb.crashes = 0; }
+  const uint32_t reason = ESP.getResetInfoPtr()->reason;
+  const bool crash = reason == REASON_EXCEPTION_RST || reason == REASON_SOFT_WDT_RST || reason == REASON_WDT_RST;
+  rb.crashes = crash ? rb.crashes + 1 : 0;
+  ESP.rtcUserMemoryWrite(0, (uint32_t *)&rb, sizeof(rb));
+  safeMode = rb.crashes >= 3;
+  Serial.printf("reset reason %u, crashes %u%s\n", reason, rb.crashes, safeMode ? " -> SAFE MODE" : "");
+}
+void clearCrashCount() {
+  RtcBoot rb = {RTC_MAGIC, 0};
+  ESP.rtcUserMemoryWrite(0, (uint32_t *)&rb, sizeof(rb));
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial.printf("\nmagicube %s\n", FW_VERSION);
+  checkCrashLoop();
+  bootOkAt = millis() + 60000;
+
+  pinMode(PIN_BL, OUTPUT);
+  analogWriteRange(255);
+  analogWriteFreq(1000);
+  setBacklight(0);
+
+  tft.init();
+  if (!LittleFS.begin()) { LittleFS.format(); LittleFS.begin(); }
+  LittleFS.mkdir("/bg");
+  LittleFS.remove("/bg/_up.tmp");
+  loadSettings();
+  applyOrientation();
+  tft.invertDisplay(cfg.invert);
+  applyColors();
+
+  TJpgDec.setJpgScale(1);
+  TJpgDec.setSwapBytes(true);
+  TJpgDec.setCallback(jpgOut);
+  refreshFiles();
+
+  if (!safeMode) bootAnimation();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.hostname(DEVICE_NAME);
+  drawInfoScreen("magicube", "Wi-Fi...", "kayitli aga baglaniyor", nullptr);
+  applyBrightness();
+
+  wm = new WiFiManager();
+  wm->setConfigPortalBlocking(false);
+  wm->setConnectTimeout(20);
+  wm->setTitle("magicube");
+  wm->setHostname(DEVICE_NAME);
+  wm->setClass("invert");
+  if (wm->autoConnect(DEVICE_NAME)) {
+    delete wm; wm = nullptr;
+    startServices();
+  } else {
+    portalMode = true;
+    drawInfoScreen("Wi-Fi kurulumu", "Ag: magicube", "telefonla bu aga baglan, sonra ac:", "192.168.4.1");
+  }
+}
+
+void loop() {
+  if (portalMode) {
+    wm->process();
+    if (WiFi.status() == WL_CONNECTED) {
+      portalMode = false;
+      wm->stopConfigPortal();
+      delete wm; wm = nullptr;
+      startServices();
+    }
+    return;
+  }
+  if (!servicesUp) return;
+
+  server.handleClient();
+  MDNS.update();
+  if (bootOkAt && millis() > bootOkAt) { bootOkAt = 0; clearCrashCount(); }
+  if (safeMode) return;   // ekran işleri yok, sadece API ve /update
+
+  briTick();
+  if (saveAt && millis() > saveAt) { saveAt = 0; saveSettings(); }
+
+  if (ipScreenUntil) {
+    if (millis() < ipScreenUntil) return;
+    ipScreenUntil = 0;
+    refreshScreen();
+  }
+
+  checkAlarms();
+  if (alarmRinging) { alarmStep(); return; }
+  if (anim != AN_NONE) { animStep(); return; }
+
+  clockTick();
+  playTick();
+  slideTick();
+}

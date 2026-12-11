@@ -1,0 +1,170 @@
+# GeekMagic HelloCubic Lite -> ESPHome
+# Wi-Fi bulamazsa "magicube" adlı hotspot açar; telefondan bağlanıp
+# 192.168.4.1 adresinden yeni Wi-Fi seçilir (captive portal).
+
+substitutions:
+  name: magicube
+  # Hava durumu konumu (Open-Meteo, API anahtarı gerekmez) - kendi şehrine göre değiştir
+  latitude: "41.01"
+  longitude: "28.97"
+
+esphome:
+  name: ${name}
+  friendly_name: Magicube
+
+esp8266:
+  board: esp12e        # flash_id okununca gerekirse esp01_1m yapılacak
+  restore_from_flash: true
+
+logger:
+  level: INFO
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  # Ağ bilgisi koda gömülmez: hotspot'a bağlanıp 192.168.4.1'den girilir
+  # ve cihazın flash'ında saklanır.
+  reboot_timeout: 0s   # Wi-Fi yoksa yeniden başlatma döngüsüne girme
+  ap:
+    ssid: "magicube"
+    password: !secret ap_password
+    ap_timeout: 30s    # 30 sn bağlanamazsa hotspot aç
+
+captive_portal:
+
+web_server:
+  port: 80
+  version: 1           # ESP8266 RAM'i için hafif sürüm
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Istanbul
+
+http_request:
+  verify_ssl: false
+  timeout: 10s
+
+globals:
+  - id: temp_c
+    type: float
+    initial_value: "NAN"
+  - id: wcode
+    type: int
+    initial_value: "-1"
+
+interval:
+  - interval: 15min
+    startup_delay: 20s
+    then:
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - http_request.get:
+                url: "http://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&current=temperature_2m,weather_code"
+                capture_response: true
+                max_response_buffer_size: 1024
+                on_response:
+                  then:
+                    - lambda: |-
+                        if (response->status_code != 200) return;
+                        json::parse_json(body, [](JsonObject root) -> bool {
+                          if (!root["current"]) return false;
+                          id(temp_c) = root["current"]["temperature_2m"];
+                          id(wcode) = root["current"]["weather_code"];
+                          return true;
+                        });
+
+# Arka ışık: GPIO5, LOW'da açık -> inverted PWM
+output:
+  - platform: esp8266_pwm
+    id: backlight_pwm
+    pin: GPIO5
+    inverted: true
+    frequency: 1000Hz
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: "Ekran Isigi"
+    output: backlight_pwm
+    restore_mode: ALWAYS_ON
+
+spi:
+  clk_pin: GPIO14
+  mosi_pin: GPIO13
+  interface: hardware
+
+font:
+  - file: "gfonts://Roboto@700"
+    id: font_big
+    size: 56
+    glyphs: "0123456789:"
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 22
+    glyphs: " !%+-./0123456789:°CDGIKMNOPRSTUYabcdefghiklmnoprstuyzçğıöşüÇĞİÖŞÜ"
+
+color:
+  - id: c_white
+    hex: "FFFFFF"
+  - id: c_gray
+    hex: "8899AA"
+  - id: c_accent
+    hex: "FFB040"
+
+display:
+  - platform: ili9xxx
+    id: screen
+    model: ST7789V
+    dimensions:
+      width: 240
+      height: 240
+    dc_pin: GPIO0
+    reset_pin: GPIO2
+    # CS kalıcı olarak GND'ye bağlı
+    spi_mode: mode3
+    data_rate: 40MHz
+    invert_colors: true
+    rotation: 180      # küpte ekran ters monte; yanlışsa 0 yapılır
+    color_palette: 8BIT   # ESP8266 RAM'i 16-bit tam tampona yetmez
+    update_interval: 1s
+    lambda: |-
+      // Saat
+      auto now = id(sntp_time).now();
+      if (now.is_valid()) {
+        it.strftime(120, 60, id(font_big), id(c_white), TextAlign::CENTER, "%H:%M", now);
+        it.strftime(120, 105, id(font_small), id(c_gray), TextAlign::CENTER, "%d.%m.%Y", now);
+      } else {
+        it.print(120, 60, id(font_small), id(c_gray), TextAlign::CENTER, "Saat bekleniyor");
+      }
+
+      // Hava durumu
+      if (!isnan(id(temp_c))) {
+        it.printf(120, 160, id(font_big), id(c_accent), TextAlign::CENTER, "%.0f", id(temp_c));
+        const char *d = "Bilinmiyor";
+        int c = id(wcode);
+        if (c == 0) d = "Acik";
+        else if (c <= 3) d = "Parcali bulutlu";
+        else if (c <= 48) d = "Sisli";
+        else if (c <= 67) d = "Yagmurlu";
+        else if (c <= 77) d = "Karli";
+        else if (c <= 82) d = "Saganak";
+        else if (c <= 86) d = "Kar saganagi";
+        else d = "Firtina";
+        it.print(120, 210, id(font_small), id(c_gray), TextAlign::CENTER, d);
+      }
+
+      // Wi-Fi yoksa hotspot bilgisini göster
+      if (!id(wifi_connected).state) {
+        it.print(120, 185, id(font_small), id(c_accent), TextAlign::CENTER, "Wi-Fi: magicube");
+        it.print(120, 212, id(font_small), id(c_gray), TextAlign::CENTER, "192.168.4.1");
+      }
+
+binary_sensor:
+  - platform: template
+    id: wifi_connected
+    lambda: return wifi::global_wifi_component->is_connected();
