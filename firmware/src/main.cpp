@@ -25,7 +25,7 @@
 #include <algorithm>
 #include <new>
 
-static const char *FW_VERSION = "1.2.0";
+static const char *FW_VERSION = "1.3.0";
 static const char *DEVICE_NAME = "magicube";
 
 #define W 240
@@ -83,6 +83,8 @@ struct Settings {
   uint8_t textMode = CM_SOLID, textAlpha = 100;
   uint16_t alarmFlashMs = 250;    // alarmda beyaz/siyah değişim hızı
   uint16_t alarmDur = 60;         // alarm süresi (sn)
+  uint8_t bgDim = 0;              // arka plan karartma %0..90 (saat/tarih/yazı etkilenmez)
+  uint8_t bgAnim = 3;             // resim değişimi: 0 yok, 1 araba, 2 sigara, 3 karışık
 } cfg;
 
 struct Alarm { uint8_t h, m, days; bool on; String label; };   // days: bit0=Pazar..bit6=Cmt, 0=bir kez
@@ -151,6 +153,18 @@ uint8_t previewVal = 0;
 
 // ---------------------------------------------------------------- yardımcılar
 static inline uint16_t be16(uint16_t c) { return (c >> 8) | (c << 8); }
+// arka plan karartma: big-endian pikselleri koyulaştırır
+uint16_t gDimK = 256;
+void applyDim() { gDimK = 256 - cfg.bgDim * 256 / 100; }
+static void dimLine(uint16_t *px, int n) {
+  const uint32_t k = gDimK;
+  if (k >= 256) return;
+  for (int i = 0; i < n; i++) {
+    const uint16_t c = be16(px[i]);
+    const uint16_t r = ((c >> 11) * k) >> 8, g = (((c >> 5) & 63) * k) >> 8, b = ((c & 31) * k) >> 8;
+    px[i] = be16((r << 11) | (g << 5) | b);
+  }
+}
 static inline uint16_t rgb565(uint32_t rgb) {
   return ((rgb >> 8) & 0xF800) | ((rgb >> 5) & 0x07E0) | ((rgb >> 3) & 0x001F);
 }
@@ -304,6 +318,8 @@ void settingsToJson(JsonObject o) {
   o["textMode"] = cfg.textMode; o["textAlpha"] = cfg.textAlpha;
   o["alarmFlashMs"] = cfg.alarmFlashMs;
   o["alarmDur"] = cfg.alarmDur;
+  o["bgDim"] = cfg.bgDim;
+  o["bgAnim"] = cfg.bgAnim;
   JsonArray a = o["alarms"].to<JsonArray>();
   for (auto &al : alarms) {
     JsonObject j = a.add<JsonObject>();
@@ -361,6 +377,8 @@ void settingsFromJson(JsonObjectConst o) {
   if (o["textColor"].is<const char *>()) cfg.textColor = hexToColor(o["textColor"], cfg.textColor);
   if (o["alarmFlashMs"].is<int>()) cfg.alarmFlashMs = constrain(o["alarmFlashMs"].as<int>(), 60, 2000);
   if (o["alarmDur"].is<int>()) cfg.alarmDur = constrain(o["alarmDur"].as<int>(), 5, 600);
+  if (o["bgDim"].is<int>()) cfg.bgDim = constrain(o["bgDim"].as<int>(), 0, 90);
+  if (o["bgAnim"].is<int>()) cfg.bgAnim = constrain(o["bgAnim"].as<int>(), 0, 3);
   if (o["alarms"].is<JsonArrayConst>()) {
     alarms.clear();
     for (JsonObjectConst j : o["alarms"].as<JsonArrayConst>()) {
@@ -823,6 +841,7 @@ void drawGradientRows(int y0, int y1) {
   for (int y = y0; y <= y1; y++) {
     float f = y / (float)(H - 1);
     uint16_t c = be16(tft.color565(12 + 50 * f, 16 + 4 * f, 48 + 50 * f));
+    dimLine(&c, 1);
     for (int i = 0; i < W; i++) lineBuf[i] = c;
     overlayLine(lineBuf, 0, y, W);
     tft.setAddrWindow(0, y, W, 1);
@@ -849,7 +868,7 @@ void drawSolidScreen(uint16_t bg, uint16_t fg) {
 bool jpgOut(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bmp) {
   if (y >= H || y > jpgY1) return false;          // istenen satırlar bitti: çözmeyi durdur
   if (y + h - 1 < jpgY0) return true;
-  for (int r = 0; r < h; r++) overlayLine(bmp + r * w, x, y + r, w);
+  for (int r = 0; r < h; r++) { dimLine(bmp + r * w, w); overlayLine(bmp + r * w, x, y + r, w); }
   tft.pushImage(x, y, w, h, bmp);
   return true;
 }
@@ -900,6 +919,7 @@ void gifDraw(GIFDRAW *pDraw) {
       int start = x, cnt = 0;
       while (x < iWidth && s[x] != t) lineBuf[cnt++] = pal[s[x++]];
       if (cnt) {
+        dimLine(lineBuf, cnt);
         overlayLine(lineBuf, pDraw->iX + start, y, cnt);
         tft.setAddrWindow(pDraw->iX + start, y, cnt, 1);
         tft.pushPixels(lineBuf, cnt);
@@ -907,10 +927,21 @@ void gifDraw(GIFDRAW *pDraw) {
     }
   } else {
     for (int x = 0; x < iWidth; x++) lineBuf[x] = pal[s[x]];
+    dimLine(lineBuf, iWidth);
     overlayLine(lineBuf, pDraw->iX, y, iWidth);
     tft.setAddrWindow(pDraw->iX, y, iWidth, 1);
     tft.pushPixels(lineBuf, iWidth);
   }
+}
+
+int gGifErr = 0;
+#define GIF_MIN_FREE 5000          // GIF açıkken Wi-Fi için bırakılacak en az bellek
+static void rebuildLayers() {
+  buildText();
+  gDateStr = "\x01";
+  time_t now = time(nullptr); struct tm tmv; localtime_r(&now, &tmv);
+  buildDate(now > 1700000000, &tmv);
+  updateRainbow();
 }
 
 void closeBackground() {
@@ -925,14 +956,23 @@ void showBackground(const String &name) {
   if (name.length() && fileExists(name)) {
     String path = "/bg/" + name;
     if (name.endsWith(".gif")) {
+      // GIF ~24 KB'lık tek parça ister: önce küçük katmanları boşalt ki en büyük boş blok GIF'e kalsın
+      dropLayer(L[LY_DATE], gDateMask); dropLayer(L[LY_TEXT], gTextMask);
+      free(gRainLUT); gRainLUT = nullptr;
       gif = new (std::nothrow) AnimatedGIF();
       if (gif) gif->begin(BIG_ENDIAN_PIXELS);
-      if (gif && gif->open(path.c_str(), gifOpen, gifClose, gifRead, gifSeek, gifDraw)) {
+      bool ok = gif && gif->open(path.c_str(), gifOpen, gifClose, gifRead, gifSeek, gifDraw);
+      gGifErr = !gif ? -100 : (ok ? 0 : gif->getLastError());
+      if (gif && !ok) { delete gif; gif = nullptr; }
+      rebuildLayers();
+      if (ok && ESP.getFreeHeap() < GIF_MIN_FREE) {   // Wi-Fi'ye yer kalmadı: çökmektense GIF'i bırak
+        gif->close(); delete gif; gif = nullptr; ok = false; gGifErr = -101;
+      }
+      if (ok) {
         bgType = BG_GIF; bgName = name; nextFrameAt = 0;
         tft.fillScreen(TFT_BLACK);
         return;
       }
-      if (gif) { delete gif; gif = nullptr; }
       Serial.printf("GIF acilamadi, heap=%u\n", ESP.getFreeHeap());
     } else {
       jpgY0 = 0; jpgY1 = H - 1;
@@ -1507,6 +1547,597 @@ void animStep() {
   }
 }
 
+// ---------------------------------------------------------------- resim değişim animasyonları
+// Hepsi kodla çiziliyor. Ekran 240x20'lik şeritler halinde çizilip gönderiliyor:
+// şerit 9.6 KB + resmin 60x60 kopyası 7.2 KB (+ yanma haritası 3.6 KB), sadece animasyon sırasında ayrılır.
+#define TS_H 20
+#define TX 60
+#define PN 40
+#define MK_N 110
+enum { TR_OFF, TR_CAR, TR_BURN, TR_MIX };
+struct TPart { float x, y, vx, vy, life, max, r; uint8_t k; };
+struct TState {
+  TPart p[PN];
+  int16_t mk[MK_N][4];
+  bool brk[MK_N];
+  int mkN;
+  // küp
+  bool cubeOn; float cubeX, cubeY, cubeHalf, yaw, pitch, roll;
+  // araba
+  bool carOn, brake; float cx, cy, h, vx, vy, ch, sh; int side, side2; float skidK; bool wasSkid;
+  // tablo / adam
+  bool picOn, burnOn; float picX, picY, picSz, border; int picK;
+  float ix, iy, burnR, fireI;
+  bool manOn, walking; float manX, manPhase, armA; int manDir;
+  uint8_t cig;   // 0 elde, 1 havada, 2 yok
+  float cigX, cigY, cigA;
+  uint32_t frame;
+};
+TFT_eSprite *tsp = nullptr;
+uint16_t *SB = nullptr, *gTex = nullptr;
+uint8_t *gBurn = nullptr;
+TState *ts = nullptr;
+int SY0 = 0;
+bool pendingOn = false; String pendingBg; uint8_t pendingKind = 0; bool gTrFlip = false;
+
+static float easeInOutCubic(float x) { x = clamp01(x); return x < 0.5f ? 4 * x * x * x : 1 - powf(-2 * x + 2, 3) / 2; }
+static inline uint16_t shadeBE(uint16_t be, int k) {
+  if (k >= 256) return be;
+  if (k <= 0) return 0;
+  const uint16_t c = be16(be);
+  const uint16_t r = ((c >> 11) * k) >> 8, g = (((c >> 5) & 63) * k) >> 8, b = ((c & 31) * k) >> 8;
+  return be16((r << 11) | (g << 5) | b);
+}
+static inline uint8_t hsh(int x, int y, uint32_t f) {
+  uint32_t h = x * 374761393u + y * 668265263u + f * 2246822519u;
+  h = (h ^ (h >> 13)) * 1274126177u;
+  return h >> 24;
+}
+static inline float frand(float a, float b) { return a + (b - a) * (random(10000) / 10000.0f); }
+
+// --- şerit içine çizim (y ekran koordinatı) ---
+static inline bool rowsHit(float y0, float y1) { return !(y1 < SY0 || y0 >= SY0 + TS_H); }
+static void sTri(float x0, float y0, float x1, float y1, float x2, float y2, uint16_t c) {
+  if (!rowsHit(min(y0, min(y1, y2)), max(y0, max(y1, y2)))) return;
+  tsp->fillTriangle(x0, y0 - SY0, x1, y1 - SY0, x2, y2 - SY0, c);
+}
+static void sCirc(float x, float y, float r, uint16_t c) {
+  if (r < 0.5f || !rowsHit(y - r, y + r)) return;
+  tsp->fillCircle(x, y - SY0, r, c);
+}
+static void sRect(float x, float y, float w, float h, uint16_t c) {
+  if (!rowsHit(y, y + h)) return;
+  tsp->fillRect(x, y - SY0, w, h, c);
+}
+static void sLine(float x0, float y0, float x1, float y1, uint16_t c) {
+  if (!rowsHit(min(y0, y1), max(y0, y1))) return;
+  tsp->drawLine(x0, y0 - SY0, x1, y1 - SY0, c);
+}
+static void sThick(float x0, float y0, float x1, float y1, float w, uint16_t c) {
+  const float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
+  if (len < 0.5f) { sCirc(x0, y0, w / 2, c); return; }
+  const float nx = -dy / len * w / 2, ny = dx / len * w / 2;
+  sTri(x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, c);
+  sTri(x0 + nx, y0 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, c);
+  sCirc(x0, y0, w / 2 - 0.5f, c);
+  sCirc(x1, y1, w / 2 - 0.5f, c);
+}
+
+// --- resmin küçük kopyası (doku) ---
+bool texOut(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bmp) {
+  if (y >= TX) return false;
+  for (int r = 0; r < h; r++) {
+    const int yy = y + r;
+    if (yy >= TX) break;
+    for (int c = 0; c < w; c++) { const int xx = x + c; if (xx < TX) gTex[yy * TX + xx] = bmp[r * w + c]; }
+  }
+  return true;
+}
+static void loadTex(const String &name) {
+  bool ok = false;
+  if (name.endsWith(".jpg") && fileExists(name)) {
+    for (int i = 0; i < TX * TX; i++) gTex[i] = 0;
+    TJpgDec.setJpgScale(4);
+    TJpgDec.setCallback(texOut);
+    ok = TJpgDec.drawFsJpg(0, 0, ("/bg/" + name).c_str(), LittleFS) == JDR_OK;
+    TJpgDec.setJpgScale(1);
+    TJpgDec.setCallback(jpgOut);
+  }
+  if (!ok) {   // GIF veya resim yok: neon desen
+    const float base = random(360);
+    for (int y = 0; y < TX; y++)
+      for (int x = 0; x < TX; x++) {
+        const float g = ((x / 6 + y / 6) & 1) ? 1.0f : 0.8f;
+        gTex[y * TX + x] = be16(hsv565(fmodf(base + x * 1.5f + y * 2.5f, 360), 0.75f, (0.35f + 0.5f * y / TX) * g));
+      }
+  }
+  dimLine(gTex, TX * TX);
+}
+
+// --- dokulu üçgen (afin eşleme) ---
+struct V2 { float x, y, u, v; };
+static void texTri(const V2 &a, const V2 &b, const V2 &c, int shade) {
+  const float minY = min(a.y, min(b.y, c.y)), maxY = max(a.y, max(b.y, c.y));
+  int y0 = max<int>(SY0, (int)ceilf(minY - 0.5f)), y1 = min<int>(SY0 + TS_H - 1, (int)floorf(maxY - 0.5f));
+  if (y0 > y1) return;
+  const float d = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+  if (fabsf(d) < 0.5f) return;
+  const float Au = ((b.u - a.u) * (c.y - a.y) - (c.u - a.u) * (b.y - a.y)) / d;
+  const float Bu = ((c.u - a.u) * (b.x - a.x) - (b.u - a.u) * (c.x - a.x)) / d;
+  const float Av = ((b.v - a.v) * (c.y - a.y) - (c.v - a.v) * (b.y - a.y)) / d;
+  const float Bv = ((c.v - a.v) * (b.x - a.x) - (b.v - a.v) * (c.x - a.x)) / d;
+  const V2 *P[3] = {&a, &b, &c};
+  for (int y = y0; y <= y1; y++) {
+    const float yc = y + 0.5f;
+    float xl = 1e9f, xr = -1e9f;
+    for (int e = 0; e < 3; e++) {
+      const V2 &p = *P[e], &q = *P[(e + 1) % 3];
+      if ((p.y <= yc && q.y > yc) || (q.y <= yc && p.y > yc)) {
+        const float x = p.x + (yc - p.y) * (q.x - p.x) / (q.y - p.y);
+        if (x < xl) xl = x;
+        if (x > xr) xr = x;
+      }
+    }
+    const int xs = max(0, (int)ceilf(xl - 0.5f)), xe = min(W - 1, (int)floorf(xr - 0.5f));
+    if (xs > xe) continue;
+    float u = a.u + Au * (xs + 0.5f - a.x) + Bu * (yc - a.y);
+    float v = a.v + Av * (xs + 0.5f - a.x) + Bv * (yc - a.y);
+    uint16_t *row = SB + (y - SY0) * W;
+    for (int x = xs; x <= xe; x++) {
+      int iu = (int)u, iv = (int)v;
+      iu = iu < 0 ? 0 : (iu >= TX ? TX - 1 : iu);
+      iv = iv < 0 ? 0 : (iv >= TX ? TX - 1 : iv);
+      row[x] = shadeBE(gTex[iv * TX + iu], shade);
+      u += Au; v += Av;
+    }
+  }
+}
+
+// --- dönen küp (her yüzünde resim) ---
+static void drawCube() {
+  const float D = 5.0f, S = ts->cubeHalf * (D - 1) / D;
+  const float cy_ = cosf(ts->yaw), sy_ = sinf(ts->yaw), cp = cosf(ts->pitch), sp = sinf(ts->pitch), cr = cosf(ts->roll), sr = sinf(ts->roll);
+  if (!rowsHit(ts->cubeY - ts->cubeHalf * 2, ts->cubeY + ts->cubeHalf * 2)) return;
+  float px[8], py[8];
+  auto rot = [&](float x, float y, float z, float &ox, float &oy, float &oz) {
+    const float x1 = x * cy_ + z * sy_, z1 = -x * sy_ + z * cy_;
+    const float y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
+    ox = x1 * cr - y2 * sr; oy = x1 * sr + y2 * cr; oz = z2;
+  };
+  for (int i = 0; i < 8; i++) {
+    const float X = (i == 1 || i == 2 || i == 5 || i == 6) ? 1 : -1;
+    const float Y = (i == 2 || i == 3 || i == 6 || i == 7) ? 1 : -1;
+    const float Z = i < 4 ? -1 : 1;
+    float x, y, z;
+    rot(X, Y, Z, x, y, z);
+    const float k = S * D / (D + z);
+    px[i] = ts->cubeX + x * k; py[i] = ts->cubeY + y * k;
+  }
+  static const uint8_t F[6][4] = {{0, 1, 2, 3}, {5, 4, 7, 6}, {1, 5, 6, 2}, {4, 0, 3, 7}, {4, 5, 1, 0}, {3, 2, 6, 7}};
+  static const int8_t N[6][3] = {{0, 0, -1}, {0, 0, 1}, {1, 0, 0}, {-1, 0, 0}, {0, -1, 0}, {0, 1, 0}};
+  const uint16_t edge = tft.color565(0, 235, 255);
+  for (int f = 0; f < 6; f++) {
+    const uint8_t *q = F[f];
+    const float cross = (px[q[1]] - px[q[0]]) * (py[q[3]] - py[q[0]]) - (py[q[1]] - py[q[0]]) * (px[q[3]] - px[q[0]]);
+    if (cross <= 0) continue;
+    float nx, ny, nz;
+    rot(N[f][0], N[f][1], N[f][2], nx, ny, nz);
+    const float l = -0.3f * nx - 0.5f * ny - 0.81f * nz;
+    const int shade = 110 + (int)(146 * (l > 0 ? l : 0));
+    const V2 a = {px[q[0]], py[q[0]], 0, 0}, b = {px[q[1]], py[q[1]], TX, 0}, c = {px[q[2]], py[q[2]], TX, TX}, d = {px[q[3]], py[q[3]], 0, TX};
+    texTri(a, b, c, ts->cubeHalf >= 119 ? 256 : shade);
+    texTri(a, c, d, ts->cubeHalf >= 119 ? 256 : shade);
+    if (ts->cubeHalf < 110)
+      for (int e = 0; e < 4; e++) sLine(px[q[e]], py[q[e]], px[q[(e + 1) % 4]], py[q[(e + 1) % 4]], edge);
+  }
+}
+
+// --- parçacıklar: 0 lastik dumanı, 1 sigara dumanı, 2 alev/kıvılcım, 3 kara duman ---
+static void spawn(uint8_t k, float x, float y, float vx, float vy, float life, float r) {
+  for (auto &p : ts->p)
+    if (p.life <= 0) { p = {x, y, vx, vy, life, life, r, k}; return; }
+}
+static void partsStep(float dt) {
+  for (auto &p : ts->p) {
+    if (p.life <= 0) continue;
+    p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    if (p.k == 0) { p.r += 14 * dt; p.vx *= 0.97f; p.vy *= 0.97f; }
+    else if (p.k == 1) { p.r += 4 * dt; p.vx += frand(-30, 30) * dt; }
+    else if (p.k == 3) { p.r += 9 * dt; }
+    else { p.vy -= 60 * dt; }
+  }
+}
+static void drawParts() {
+  for (auto &p : ts->p) {
+    if (p.life <= 0) continue;
+    const float f = p.life / p.max;
+    uint16_t c;
+    float r = p.r;
+    if (p.k == 0) { const int g = 40 + 90 * f; c = tft.color565(g, g, g + 8); }
+    else if (p.k == 1) { const int g = 60 + 110 * f; c = tft.color565(g, g, g + 10); }
+    else if (p.k == 3) { const int g = 20 + 40 * f; c = tft.color565(g, g - 4, g - 6); }
+    else { c = f > 0.6f ? tft.color565(255, 235, 110) : (f > 0.3f ? tft.color565(255, 140, 20) : tft.color565(200, 45, 10)); r *= 0.4f + 0.6f * f; }
+    sCirc(p.x, p.y, r, c);
+  }
+}
+
+// ================================================================ sahne 1: araba
+static uint16_t rdG, rdGl, rdA, rdE, rdD;
+static void roadRow(int y, uint16_t *row) {
+  const bool gl = (y % 30) == 0;
+  for (int x = 0; x < W; x++) row[x] = (gl || x % 30 == 0) ? rdGl : rdG;
+  for (int x = 64; x <= 176; x++) row[x] = rdA;
+  row[66] = row[67] = row[173] = row[174] = rdE;
+  if (((y + 6) % 40) < 22) for (int x = 118; x <= 121; x++) row[x] = rdD;
+}
+static void carPt(float f, float s, float &x, float &y) { x = ts->cx + f * ts->ch - s * ts->sh; y = ts->cy + f * ts->sh + s * ts->ch; }
+static void carQuad(float f0, float s0, float f1, float s1, float f2, float s2, float f3, float s3, uint16_t c) {
+  float x0, y0, x1, y1, x2, y2, x3, y3;
+  carPt(f0, s0, x0, y0); carPt(f1, s1, x1, y1); carPt(f2, s2, x2, y2); carPt(f3, s3, x3, y3);
+  sTri(x0, y0, x1, y1, x2, y2, c);
+  sTri(x0, y0, x2, y2, x3, y3, c);
+}
+static void carRect(float f0, float f1, float s0, float s1, uint16_t c) { carQuad(f0, s0, f1, s0, f1, s1, f0, s1, c); }
+static void drawCar() {
+  if (!ts->carOn || !rowsHit(ts->cy - 90, ts->cy + 90)) return;
+  // farlar
+  const uint16_t beam = tft.color565(70, 64, 26);
+  for (int sg = -1; sg <= 1; sg += 2) carQuad(20, sg * 6, 20, sg * 8, 88, sg * 8 + 24, 88, sg * 6 - 18, beam);
+  // gölge
+  const float ox = ts->cx, oy = ts->cy;
+  ts->cx += 3; ts->cy += 4;
+  carRect(-21, 22, -12, 12, tft.color565(6, 4, 10));
+  ts->cx = ox; ts->cy = oy;
+  // tekerler
+  const uint16_t tire = tft.color565(14, 14, 18);
+  carRect(8, 15, -13.5f, -9, tire); carRect(8, 15, 9, 13.5f, tire);
+  carRect(-15, -8, -13.5f, -9, tire); carRect(-15, -8, 9, 13.5f, tire);
+  // gövde
+  const uint16_t body = tft.color565(255, 40, 95), roof = tft.color565(190, 25, 70), glass = tft.color565(40, 62, 115), white = TFT_WHITE;
+  carRect(-20, 20, -11, 11, body);
+  carQuad(20, -9, 23, -6, 23, 6, 20, 9, body);
+  carQuad(9, -8.5f, 9, 8.5f, 3, 9, 3, -9, glass);
+  carRect(-9, 3, -8.5f, 8.5f, roof);
+  carRect(-14, -9, -8, 8, glass);
+  for (int sg = -1; sg <= 1; sg += 2) {
+    carRect(9, 23, sg * 1.5f, sg * 3.2f, white);
+    carRect(-9, 3, sg * 1.5f, sg * 3.2f, white);
+    carRect(-20, -14, sg * 1.5f, sg * 3.2f, white);
+    carRect(18, 20.5f, sg * 5, sg * 9, tft.color565(255, 250, 200));
+    carRect(-20.8f, -18.5f, sg * 5, sg * 9, ts->brake ? tft.color565(255, 30, 30) : tft.color565(150, 20, 30));
+  }
+}
+static void drawCarScene() {
+  for (int y = SY0; y < SY0 + TS_H; y++) roadRow(y, SB + (y - SY0) * W);
+  const uint16_t mark = tft.color565(12, 12, 16);
+  for (int i = 1; i < ts->mkN; i++) {
+    if (ts->brk[i]) continue;
+    const int16_t *a = ts->mk[i - 1], *b = ts->mk[i];
+    sThick(a[0], a[1], b[0], b[1], 3, mark);
+    sThick(a[2], a[3], b[2], b[3], 3, mark);
+  }
+  drawParts();
+  drawCar();
+  if (ts->cubeOn) drawCube();
+}
+static void carStep(float tc, float dt) {
+  const float sp = sqrtf(ts->vx * ts->vx + ts->vy * ts->vy);
+  float w, target, grip;
+  ts->brake = false;
+  if (tc < 1.0f) { w = 0; target = 250; grip = 20; }
+  else if (tc < 1.6f) { w = ts->side * ts->skidK; target = sp * 0.97f; grip = 1.5f; ts->brake = true; }
+  else if (tc < 2.4f) { w = -ts->side * 2.7f; target = 260; grip = 4; }
+  else { w = ts->side2 * 1.7f; target = 340; grip = 7; }
+  ts->h += w * dt;
+  const float hx = cosf(ts->h), hy = sinf(ts->h);
+  const float ns = sp + constrain(target - sp, -300 * dt, 300 * dt);
+  const float a = min(1.0f, grip * dt);
+  ts->vx += (hx * ns - ts->vx) * a;
+  ts->vy += (hy * ns - ts->vy) * a;
+  ts->cx += ts->vx * dt; ts->cy += ts->vy * dt;
+}
+
+static void renderFrame(void (*fn)()) {
+  for (SY0 = 0; SY0 < H; SY0 += TS_H) { fn(); tsp->pushSprite(0, SY0); }
+  ts->frame++;
+  yield();
+}
+
+static void sceneCar(const String &next) {
+  rdG = be16(tft.color565(16, 8, 30)); rdGl = be16(tft.color565(48, 16, 76)); rdA = be16(tft.color565(34, 32, 44));
+  rdE = be16(tft.color565(0, 230, 255)); rdD = be16(tft.color565(255, 200, 0));
+  ts->cubeOn = true; ts->cubeX = 120; ts->cubeY = 120;
+  // 1) resim küçülüp küpe dönüşür, dönerek uçup gider
+  uint32_t t0 = millis(), e;
+  while ((e = millis() - t0) < 1100) {
+    ts->cubeHalf = 120 - 78 * easeInOutCubic(e / 450.0f);
+    const float s = clamp01((e - 300) / 800.0f);
+    ts->yaw = s * s * 7; ts->pitch = s * 0.8f; ts->roll = s * 0.3f;
+    const float f = clamp01((e - 650) / 450.0f);
+    ts->cubeY = 120 - 230 * f * f;
+    renderFrame(drawCarScene);
+  }
+  ts->cubeOn = false;
+  // 2) araba gelir, kayar, rastgele dönüp çıkar
+  ts->carOn = true; ts->cx = 120; ts->cy = 275; ts->h = -PI / 2; ts->vx = ts->vy = 0;
+  ts->side = random(2) ? 1 : -1; ts->side2 = random(2) ? 1 : -1; ts->skidK = frand(3.4f, 5.6f);
+  float simT = 0; int step = 0; uint32_t last = millis(), goneAt = 0;
+  t0 = millis();
+  while (true) {
+    const float real = (millis() - t0) / 1000.0f;
+    while (simT < real) {
+      carStep(simT, 0.01f);
+      simT += 0.01f;
+      step++;
+      const float sp = sqrtf(ts->vx * ts->vx + ts->vy * ts->vy);
+      const bool skid = sp > 40 && (ts->vx * cosf(ts->h) + ts->vy * sinf(ts->h)) / sp < 0.95f;
+      if (!skid) ts->wasSkid = false;
+      if (skid && (step % 3) == 0) {
+        ts->ch = cosf(ts->h); ts->sh = sinf(ts->h);
+        float x0, y0, x1, y1;
+        carPt(-12, -11, x0, y0); carPt(-12, 11, x1, y1);
+        if (ts->mkN < MK_N) {
+          int16_t *m = ts->mk[ts->mkN];
+          m[0] = x0; m[1] = y0; m[2] = x1; m[3] = y1;
+          ts->brk[ts->mkN] = !ts->wasSkid;
+          ts->mkN++;
+        }
+        ts->wasSkid = true;
+        if ((step % 6) == 0) spawn(0, random(2) ? x0 : x1, random(2) ? y0 : y1, frand(-20, 20), frand(-20, 20), frand(0.5f, 0.9f), 3);
+      }
+    }
+    const uint32_t now = millis();
+    partsStep((now - last) / 1000.0f);
+    last = now;
+    ts->ch = cosf(ts->h); ts->sh = sinf(ts->h);
+    const bool gone = simT > 1.0f && (ts->cx < -70 || ts->cx > 310 || ts->cy < -70 || ts->cy > 310);
+    if (gone && !goneAt) goneAt = now;
+    if ((goneAt && now - goneAt > 350) || simT > 5.0f) break;
+    renderFrame(drawCarScene);
+  }
+  ts->carOn = false;
+  // 3) yeni resimli küp düşer, döner, yerine oturur ve ekranı kaplar
+  loadTex(next);
+  ts->cubeOn = true; ts->cubeHalf = 42;
+  t0 = millis(); last = t0;
+  while ((e = millis() - t0) < 1550) {
+    const float p = easeOutCubic(clamp01(e / 1100.0f));
+    ts->yaw = 5 * PI * (1 - p); ts->pitch = 0.9f * (1 - p); ts->roll = 0.35f * (1 - p);
+    ts->cubeY = -80 + 200 * easeOutBack(clamp01(e / 700.0f));
+    ts->cubeHalf = 42 + 78 * easeInOutCubic((e - 1100) / 420.0f);
+    const uint32_t now = millis();
+    partsStep((now - last) / 1000.0f);
+    last = now;
+    renderFrame(drawCarScene);
+  }
+  ts->yaw = ts->pitch = ts->roll = 0; ts->cubeY = 120; ts->cubeHalf = 120;
+  renderFrame(drawCarScene);
+}
+
+// ================================================================ sahne 2: sigara
+#define FLOOR_Y 204
+static void wallRow(int y, uint16_t *row) {
+  uint16_t c, s;
+  if (y < FLOOR_Y - 4) {
+    const float f = y / (float)FLOOR_Y;
+    const int r = 32 - 18 * f + 70 * ts->fireI, g = 24 - 14 * f + 28 * ts->fireI, b = 44 - 22 * f;
+    c = be16(tft.color565(r, g, b)); s = be16(tft.color565(r + 7, g + 6, b + 9));
+    for (int x = 0; x < W; x++) row[x] = (x % 24) < 3 ? s : c;
+    return;
+  }
+  if (y < FLOOR_Y) c = be16(tft.color565(70, 52, 46));
+  else {
+    const float f = (y - FLOOR_Y) / 36.0f;
+    const int r = 46 - 18 * f + 40 * ts->fireI, g = 30 - 12 * f + 16 * ts->fireI;
+    c = ((y - FLOOR_Y) % 12) == 11 ? be16(tft.color565(r / 2, g / 2, 8)) : be16(tft.color565(r, g, 16));
+  }
+  for (int x = 0; x < W; x++) row[x] = c;
+}
+static void drawPic() {
+  const int px = ts->picX, py = ts->picY, sz = max(4, (int)ts->picSz), b = ts->border;
+  if (b > 0) {
+    sRect(px - b + 6, py - b + 7, sz + 2 * b, sz + 2 * b, tft.color565(8, 5, 12));
+    sRect(px - b, py - b, sz + 2 * b, sz + 2 * b, tft.color565(205, 160, 60));
+    sRect(px - 2, py - 2, sz + 4, sz + 4, tft.color565(90, 60, 20));
+  }
+  const int ya = max(py, SY0), yb = min(py + sz, SY0 + TS_H);
+  if (ya >= yb) return;
+  const int xa = max(px, 0), xb = min(px + sz, W);
+  const uint32_t stp = (TX << 16) / sz;
+  const uint16_t glow[4] = {be16(tft.color565(255, 240, 120)), be16(tft.color565(255, 170, 30)), be16(tft.color565(255, 110, 10)), be16(tft.color565(220, 50, 10))};
+  for (int y = ya; y < yb; y++) {
+    int v = ((uint32_t)(y - py) * stp) >> 16;
+    if (v >= TX) v = TX - 1;
+    const uint16_t *tr = gTex + v * TX;
+    const uint8_t *br = gBurn ? gBurn + v * TX : nullptr;
+    uint16_t *row = SB + (y - SY0) * W;
+    uint32_t uf = (uint32_t)(xa - px) * stp;
+    for (int x = xa; x < xb; x++, uf += stp) {
+      int u = uf >> 16;
+      if (u >= TX) u = TX - 1;
+      uint16_t c = tr[u];
+      if (ts->burnOn && br) {
+        const int rr = (int)ts->burnR - br[u];
+        if (rr > 16) {   // yanmış: arkası görünür, arada köz
+          if (rr < 40 && hsh(x, y, ts->frame >> 1) > 250) row[x] = glow[3];
+          continue;
+        }
+        if (rr > 6) c = glow[hsh(x >> 1, y >> 1, ts->frame) & 3];
+        else if (rr > -14) c = shadeBE(c, 256 - (rr + 14) * 10);
+      }
+      row[x] = shadeBE(c, ts->picK);
+    }
+  }
+}
+static void manHand(float &hx, float &hy) {
+  const float sx = ts->manX + ts->manDir * 2, sy = FLOOR_Y - 72;
+  hx = sx + ts->manDir * sinf(ts->armA) * 32; hy = sy + cosf(ts->armA) * 32;
+}
+static void drawMan() {
+  if (!ts->manOn || !rowsHit(FLOOR_Y - 110, FLOOR_Y + 4)) return;
+  const float mx = ts->manX, fy = FLOOR_Y;
+  const int d = ts->manDir;
+  const float sw = ts->walking ? sinf(ts->manPhase) * 0.5f : 0;
+  const uint16_t col = tft.color565(236, 236, 248), back = tft.color565(170, 170, 190), dark = tft.color565(10, 10, 14);
+  const float hipX = mx, hipY = fy - 40, shX = mx + d * 2, shY = fy - 72;
+  sThick(shX, shY, shX + d * sinf(-sw) * 32, shY + cosf(-sw) * 32, 5, back);           // arka kol
+  sThick(hipX, hipY, hipX + d * sinf(-sw) * 40, hipY + cosf(-sw) * 40, 6, back);       // arka bacak
+  sThick(hipX, hipY, hipX + d * sinf(sw) * 40, hipY + cosf(sw) * 40, 6, col);          // ön bacak
+  sThick(hipX, hipY, shX, shY - 4, 9, col);                                            // gövde
+  const float hx0 = mx + d * 3, hy0 = fy - 88;
+  sCirc(hx0, hy0, 10, col);                                                            // kafa
+  sRect(d > 0 ? hx0 : hx0 - 11, hy0 - 4, 11, 3, dark);                                 // gözlük
+  sCirc(hx0 + d * 7, hy0 - 1, 2.5f, dark);
+  float hx, hy;
+  manHand(hx, hy);
+  sThick(shX, shY, hx, hy, 5, col);                                                    // ön kol
+  if (ts->cig == 0) {
+    const float ex = hx + d * 8, ey = hy - 3;
+    sThick(hx, hy, ex, ey, 2, TFT_WHITE);
+    const bool hot = (ts->frame / 3) & 1;
+    sCirc(ex, ey, 2, hot ? tft.color565(255, 210, 60) : tft.color565(255, 90, 20));
+  }
+}
+static void drawCig() {
+  if (ts->cig != 1) return;
+  const float dx = cosf(ts->cigA) * 4, dy = sinf(ts->cigA) * 4;
+  sThick(ts->cigX - dx, ts->cigY - dy, ts->cigX + dx, ts->cigY + dy, 2, TFT_WHITE);
+  sCirc(ts->cigX + dx, ts->cigY + dy, 2.5f, tft.color565(255, 180, 40));
+}
+static void drawBurnScene() {
+  for (int y = SY0; y < SY0 + TS_H; y++) wallRow(y, SB + (y - SY0) * W);
+  if (ts->picOn) drawPic();
+  drawMan();
+  drawParts();
+  drawCig();
+}
+
+static void sceneBurn(const String &next) {
+  ts->picOn = true; ts->picK = 256; ts->manDir = 1; ts->cig = 0; ts->armA = 0.25f;
+  const float PX = 104, PY = 36, PS = 120;
+  const int iu = random(12, 48), iv = random(12, 48);
+  ts->ix = PX + iu * PS / TX; ts->iy = PY + iv * PS / TX;
+  // yanma haritası: çarpma noktasına uzaklık + pürüzlü gürültü
+  {
+    uint8_t g[9][9];
+    for (auto &r : g) for (auto &v : r) v = random(42);
+    for (int v = 0; v < TX; v++)
+      for (int u = 0; u < TX; u++) {
+        const float gx = u / 7.5f, gy = v / 7.5f;
+        const int x0 = (int)gx, y0 = (int)gy;
+        const float fx = gx - x0, fy = gy - y0;
+        const float n = (g[y0][x0] * (1 - fx) + g[y0][x0 + 1] * fx) * (1 - fy) + (g[y0 + 1][x0] * (1 - fx) + g[y0 + 1][x0 + 1] * fx) * fy;
+        const float dd = sqrtf((float)(u - iu) * (u - iu) + (float)(v - iv) * (v - iv)) * 2.4f + n;
+        gBurn[v * TX + u] = dd > 250 ? 250 : (uint8_t)dd;
+      }
+  }
+  uint32_t t0 = millis(), e, last = t0;
+  float relX = 0, relY = 0;
+  bool hit = false;
+  while ((e = millis() - t0) < 6400) {
+    const uint32_t now = millis();
+    const float dt = (now - last) / 1000.0f;
+    last = now;
+    // tablo küçülüp duvara asılır
+    const float s = easeInOutCubic(e / 600.0f);
+    ts->picX = PX * s; ts->picY = PY * s; ts->picSz = 240 - (240 - PS) * s; ts->border = 7 * s;
+    // adam yürüyerek gelir
+    ts->manOn = e > 600 && e < 5200;
+    if (e < 2000) { ts->walking = true; ts->manX = -25 + 87 * clamp01((e - 600) / 1400.0f); ts->manPhase += dt * 9; }
+    else if (e < 3300) { ts->walking = false; ts->manX = 62; }
+    if (e >= 2000 && e < 2350) ts->armA = 0.25f + 2.1f * smooth01((e - 2000) / 350.0f);
+    if (e >= 2850 && e < 3200) ts->armA = 2.35f - 2.1f * smooth01((e - 2850) / 350.0f);
+    if (e >= 3300) { ts->walking = true; ts->manDir = -1; ts->manX = 62 - 100 * clamp01((e - 3300) / 1600.0f); ts->manPhase += dt * 9; }
+    // sigara dumanı
+    if (ts->cig == 0 && ts->manOn && (ts->frame % 3) == 0) {
+      float hx, hy; manHand(hx, hy);
+      spawn(1, hx + ts->manDir * 8, hy - 4, frand(-6, 6), frand(-28, -18), frand(0.8f, 1.3f), 1.5f);
+    }
+    // fırlatma
+    if (e >= 2350 && ts->cig == 0) { ts->cig = 1; manHand(relX, relY); relX += 8; }
+    if (ts->cig == 1) {
+      const float p = clamp01((e - 2350) / 500.0f);
+      ts->cigX = relX + (ts->ix - relX) * p; ts->cigY = relY + (ts->iy - relY) * p - 55 * sinf(PI * p);
+      ts->cigA = p * 14;
+      if ((ts->frame & 1) == 0) spawn(2, ts->cigX, ts->cigY, frand(-10, 10), frand(-10, 10), 0.25f, 2);
+      if (p >= 1) { ts->cig = 2; hit = true; for (int i = 0; i < 10; i++) spawn(2, ts->ix, ts->iy, frand(-90, 90), frand(-110, 20), frand(0.3f, 0.6f), 3); }
+    }
+    // yanma
+    if (hit && e < 5000) {
+      ts->burnOn = true;
+      const float p = clamp01((e - 2850) / 2100.0f);
+      ts->burnR = 275 * powf(p, 1.3f);
+      ts->fireI = sinf(PI * p) * frand(0.65f, 1.0f);
+      for (int i = 0; i < 3; i++) {
+        const float a = frand(0, 2 * PI), r = (ts->burnR - 20) / 2.4f;
+        const float fx = ts->ix + cosf(a) * r * PS / TX, fy = ts->iy + sinf(a) * r * PS / TX;
+        if (r > 0 && fx > PX && fx < PX + PS && fy > PY && fy < PY + PS) spawn(2, fx, fy, frand(-15, 15), frand(-80, -40), frand(0.35f, 0.7f), frand(3, 6));
+      }
+      if ((ts->frame % 4) == 0 && ts->burnR > 30) spawn(3, ts->ix + frand(-30, 30), ts->iy + frand(-30, 10), frand(-8, 8), frand(-40, -25), frand(0.8f, 1.4f), 4);
+    }
+    // yeni resim belirir, sonra ekranı kaplar
+    if (e >= 5000 && ts->burnOn) {
+      ts->burnOn = false; ts->fireI = 0;
+      loadTex(next);
+      last = millis();
+    }
+    if (e >= 5000) {
+      ts->picK = 256 * clamp01((e - 5000) / 700.0f);
+      const float g = easeInOutCubic((e - 5800) / 500.0f);
+      const float pop = e < 5800 ? 0.85f + 0.15f * easeOutBack(clamp01((e - 5000) / 600.0f)) : 1.0f;
+      const float sz = PS * pop;
+      ts->picSz = sz + (240 - sz) * g;
+      ts->picX = (PX + (PS - sz) / 2) * (1 - g); ts->picY = (PY + (PS - sz) / 2) * (1 - g);
+      ts->border = 7 * (1 - g);
+    }
+    partsStep(dt);
+    renderFrame(drawBurnScene);
+  }
+  ts->picX = ts->picY = 0; ts->picSz = 240; ts->border = 0; ts->picK = 256; ts->burnOn = false;
+  for (auto &p : ts->p) p.life = 0;
+  renderFrame(drawBurnScene);
+}
+
+static void transFree() {
+  if (tsp) { tsp->deleteSprite(); delete tsp; tsp = nullptr; }
+  free(gTex); gTex = nullptr;
+  free(gBurn); gBurn = nullptr;
+  delete ts; ts = nullptr;
+  SB = nullptr;
+}
+// Eski resimden yeni resme animasyonlu geçiş. Bellek yetmezse false döner.
+bool bgTransition(const String &next, uint8_t kind) {
+  closeBackground();   // GIF belleğini boşalt
+  tsp = new (std::nothrow) TFT_eSprite(&tft);
+  if (tsp) { tsp->setColorDepth(16); if (!tsp->createSprite(W, TS_H)) { delete tsp; tsp = nullptr; } }
+  gTex = (uint16_t *)malloc(TX * TX * 2);
+  if (kind == TR_BURN) gBurn = (uint8_t *)malloc(TX * TX);
+  ts = new (std::nothrow) TState();
+  if (!tsp || !gTex || !ts || (kind == TR_BURN && !gBurn)) {
+    Serial.printf("gecis icin bellek yok, heap=%u\n", ESP.getFreeHeap());
+    transFree();
+    return false;
+  }
+  SB = (uint16_t *)tsp->getPointer();
+  loadTex(bgName.length() ? bgName : cfg.current);
+  if (kind == TR_CAR) sceneCar(next); else sceneBurn(next);
+  transFree();
+  bgName = next;
+  refreshScreen();
+  return true;
+}
+void runPendingBg() {
+  pendingOn = false;
+  uint8_t k = pendingKind ? pendingKind : cfg.bgAnim;
+  pendingKind = 0;
+  if (k == TR_MIX) { gTrFlip = !gTrFlip; k = gTrFlip ? TR_CAR : TR_BURN; }
+  if (k == TR_OFF || !bgTransition(pendingBg, k)) { bgName = pendingBg; refreshScreen(); }
+}
+void queueBg(const String &name, uint8_t kind) {
+  if (!kind && cfg.bgAnim == TR_OFF) { bgName = name; refreshScreen(); return; }
+  pendingBg = name; pendingKind = kind; pendingOn = true;
+}
+
 // ---------------------------------------------------------------- HTTP API
 void sendJson(int code, JsonDocument &doc) {
   String out;
@@ -1536,6 +2167,10 @@ void handleInfo() {
   doc["ringing"] = alarmRinging;
   doc["ip"] = WiFi.localIP().toString();
   doc["current"] = bgName;
+  doc["up"] = millis() / 1000;
+  doc["bgType"] = (int)bgType;
+  doc["gifErr"] = gGifErr;
+  doc["reset"] = ESP.getResetInfo();
   time_t now = time(nullptr);
   doc["time"] = (uint32_t)now;
   JsonArray a = doc["files"].to<JsonArray>();
@@ -1551,6 +2186,7 @@ void handleSettings() {
   settingsFromJson(doc.as<JsonObjectConst>());
   saveSettings();
   applyColors();
+  applyDim();
   previewUntil = 0;
   applyBrightness();
   if (cfg.tz != oldTz) { setenv("TZ", cfg.tz.c_str(), 1); tzset(); }
@@ -1578,8 +2214,7 @@ void handleShow() {
   cfg.current = n;
   saveSettings();
   if (anim == AN_CONNECT) animCleanup();
-  bgName = n;
-  refreshScreen();
+  if (n != bgName) queueBg(n, 0); else refreshScreen();
   sendOk(true);
 }
 
@@ -1670,6 +2305,12 @@ void handleAnim() {
   sendOk(true);
   if (n == "connect") startConnectAnim("onizleme");
   else if (n == "copy") startCopyDemo();
+  else if (n == "car" || n == "burn") {
+    String next = bgName;
+    for (size_t i = 0; i < files.size(); i++) if (files[i].name == bgName) { next = files[(i + 1) % files.size()].name; break; }
+    if (!next.length() && !files.empty()) next = files[0].name;
+    queueBg(next, n == "car" ? TR_CAR : TR_BURN);
+  }
   else if (n == "boot") {
     if (anim == AN_CONNECT) animCleanup();
     if (anim != AN_NONE || cp.active) return;
@@ -1849,8 +2490,8 @@ void slideTick() {
   if (millis() - shownAt < cfg.slideSec * 1000UL) return;
   size_t idx = 0;
   for (size_t i = 0; i < files.size(); i++) if (files[i].name == bgName) { idx = (i + 1) % files.size(); break; }
-  bgName = files[idx].name;
-  refreshScreen();
+  shownAt = millis();
+  queueBg(files[idx].name, 0);
 }
 
 // ---------------------------------------------------------------- setup / loop
@@ -1889,6 +2530,7 @@ void setup() {
   applyOrientation();
   tft.invertDisplay(cfg.invert);
   applyColors();
+  applyDim();
 
   TJpgDec.setJpgScale(1);
   TJpgDec.setSwapBytes(true);
@@ -1947,6 +2589,7 @@ void loop() {
   checkAlarms();
   if (alarmRinging) { alarmStep(); return; }
   if (anim != AN_NONE) { animStep(); return; }
+  if (pendingOn) { runPendingBg(); return; }
 
   clockTick();
   playTick();

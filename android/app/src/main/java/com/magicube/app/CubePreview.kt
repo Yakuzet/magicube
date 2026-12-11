@@ -144,6 +144,7 @@ fun CubePreview(
         } else {
             drawRect(Brush.verticalGradient(listOf(Color(12, 16, 48), Color(62, 20, 98))))
         }
+        if (s.bgDim > 0) drawRect(Color.Black.copy(alpha = s.bgDim / 100f))
         drawCubeOverlay(s, cal, k, tm, bounds = bounds)
         val b = selected?.let { bounds[it] }
         if (b != null) {

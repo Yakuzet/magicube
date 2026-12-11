@@ -55,6 +55,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Gif
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Movie
@@ -104,6 +107,7 @@ import kotlinx.coroutines.withContext
 private data class Tab(val title: String, val icon: ImageVector)
 
 private val TABS = listOf(
+    Tab("Ana", Icons.Default.Home),
     Tab("Ekran", Icons.Default.Wallpaper),
     Tab("Saat", Icons.Default.Schedule),
     Tab("Alarm", Icons.Default.Alarm),
@@ -149,9 +153,10 @@ fun MainScreen(
                         if (s == null) {
                             Text(state.error ?: "Yükleniyor…", color = Neo.TextDim, modifier = Modifier.padding(top = 40.dp))
                         } else when (t) {
-                            0 -> ScreenTab(state, s, onPickImage, onPickVideo)
-                            1 -> ClockTab(state, s)
-                            2 -> AlarmTab(state, s)
+                            0 -> HomeTab(state, s) { tab = it }
+                            1 -> ScreenTab(state, s, onPickImage, onPickVideo)
+                            2 -> ClockTab(state, s)
+                            3 -> AlarmTab(state, s)
                             else -> DeviceTab(state, s, onChangeCube)
                         }
                     }
@@ -336,6 +341,29 @@ private fun ScreenTab(state: AppState, s: CubeSettings, onPickImage: (Uri) -> Un
                 "Resim değiştirme", if (s.slideSec == 0) "kapalı" else "${s.slideSec} sn",
                 s.slideSec.toFloat(), 0f..300f, steps = 0,
             ) { v -> state.edit { it.copy(slideSec = (v / 5).toInt() * 5) } }
+        }
+        GlassCard(Modifier.fillMaxWidth()) {
+            SectionTitle("Arka plan ve geçiş")
+            NeonSlider("Arka planı karart", if (s.bgDim == 0) "kapalı" else "%${s.bgDim}", s.bgDim.toFloat(), 0f..90f) { v ->
+                state.edit { it.copy(bgDim = (v / 5).toInt() * 5) }
+            }
+            Text("Sadece resim koyulaşır; saat, tarih ve yazı aynı kalır.", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(4.dp))
+            Text("Resim değişirken", style = MaterialTheme.typography.bodyLarge)
+            PillChoice(TRANSITION_NAMES.mapIndexed { i, n -> i to n }, s.bgAnim, { v -> state.edit { it.copy(bgAnim = v) } })
+            Text(
+                when (s.bgAnim) {
+                    1 -> "Resim küpe dönüşüp uçar, yolda bir araba kayarak çıkar, yeni resimli küp dönerek gelir."
+                    2 -> "Bir adam gelip sigarasını resme atar, resim yanar ve yenisi belirir."
+                    3 -> "Araba ve sigara sırayla oynar."
+                    else -> "Resim animasyonsuz değişir."
+                },
+                color = Neo.TextDim, style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                NeonButton("Araba", Modifier.weight(1f), icon = Icons.Default.DirectionsCar, subtle = true) { state.fire { anim("car") } }
+                NeonButton("Sigara", Modifier.weight(1f), icon = Icons.Default.LocalFireDepartment, subtle = true) { state.fire { anim("burn") } }
+            }
         }
     }
 
