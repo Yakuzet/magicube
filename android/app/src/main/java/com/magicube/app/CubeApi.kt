@@ -76,6 +76,9 @@ data class CubeSettings(
     val alarmDur: Int = 60,
     val bgDim: Int = 0,
     val bgAnim: Int = 3,
+    val radarH: String = "#FF3DCB",
+    val radarM: String = "#8B5CFF",
+    val radarT: String = "#3DF5FF",
     val alarms: List<Alarm> = emptyList(),
 ) {
     fun toJson() = JSONObject().apply {
@@ -93,6 +96,7 @@ data class CubeSettings(
         put("textColor", textColor); put("textMode", textMode); put("textAlpha", textAlpha)
         put("alarmFlashMs", alarmFlashMs); put("alarmDur", alarmDur)
         put("bgDim", bgDim); put("bgAnim", bgAnim)
+        put("radarH", radarH); put("radarM", radarM); put("radarT", radarT)
         put("alarms", JSONArray().apply { alarms.forEach { put(it.toJson()) } })
     }
 
@@ -148,6 +152,9 @@ data class CubeSettings(
                 alarmDur = o.optInt("alarmDur", d.alarmDur),
                 bgDim = o.optInt("bgDim", d.bgDim),
                 bgAnim = o.optInt("bgAnim", d.bgAnim),
+                radarH = o.optString("radarH", d.radarH),
+                radarM = o.optString("radarM", d.radarM),
+                radarT = o.optString("radarT", d.radarT),
                 alarms = buildList { if (arr != null) for (i in 0 until arr.length()) add(Alarm.from(arr.getJSONObject(i))) },
             )
         }

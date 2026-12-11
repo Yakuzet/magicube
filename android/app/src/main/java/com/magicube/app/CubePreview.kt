@@ -43,7 +43,7 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-val STYLE_NAMES = listOf("Klasik", "Segment", "LED", "Analog", "Dikey")
+val STYLE_NAMES = listOf("Klasik", "Segment", "LED", "Analog", "Dikey", "Radar")
 const val EL_CLOCK = 0
 const val EL_DATE = 1
 const val EL_TEXT = 2
@@ -234,7 +234,7 @@ private fun DrawScope.drawClock(s: CubeSettings, cal: Calendar, k: Float, tm: Te
     val sec = cal.get(Calendar.SECOND)
     val h = cal.get(Calendar.HOUR_OF_DAY).let { if (s.h24) it else ((it + 11) % 12 + 1) }
     val m = cal.get(Calendar.MINUTE)
-    val showSec = s.showSec && s.clockStyle != 3 && s.clockStyle != 4
+    val showSec = s.showSec && s.clockStyle != 3 && s.clockStyle != 4 && s.clockStyle != 5
     val hm = if (showSec) "%02d:%02d:%02d".format(h, m, sec) else "%02d:%02d".format(h, m)
     val colonOn = !(s.blink && sec % 2 == 1)
     val cx = 120f + s.posX; val cy = 100f + s.posY
@@ -301,6 +301,52 @@ private fun DrawScope.drawClock(s: CubeSettings, cal: Calendar, k: Float, tm: Te
                 hand(hr * 30, 8f, 36f, maxOf(3f, 7 * kk)); hand(mn * 6, 10f, 54f, maxOf(2f, 5 * kk))
                 if (s.seconds) hand(sec * 6f, 14f, 58f, maxOf(1.5f, 2 * kk))
                 drawCircle(br, maxOf(2f, 5 * kk) * k, Offset(cx * k, cy * k), a)
+            }
+            return Rect(cx - R - 3, cy - R - 3, cx + R + 3, cy + R + 3)
+        }
+        5 -> {
+            // Radar: firmware ile aynı ölçüler (küp pikseli)
+            val kk = minOf(sc, 1f)
+            val R = 76f * kk
+            val mn = m + sec / 60f
+            val hr = (cal.get(Calendar.HOUR_OF_DAY) % 12) + mn / 60f
+            val main = hex(s.clockColor)
+            paint { b, c, a ->
+                val multi = b == null && s.colorMode == 0 && c == main
+                fun br(col: Color): Brush = b ?: Brush.linearGradient(listOf(if (multi) col else c, if (multi) col else c))
+                val o = Offset(cx * k, cy * k)
+                fun pt(deg: Float, r: Float) = Offset((cx + cos(Math.toRadians(deg - 90.0).toFloat()) * r) * k, (cy + sin(Math.toRadians(deg - 90.0).toFloat()) * r) * k)
+                fun ring(r: Float, w: Float, frac: Float, col: Color) {
+                    val brush = br(col)
+                    val tl = Offset((cx - r) * k, (cy - r) * k); val sz = Size(2 * r * k, 2 * r * k)
+                    drawArc(brush, -90f, 360f * frac, false, tl, sz, alpha = a, style = Stroke(w * k, cap = StrokeCap.Round))
+                    drawCircle(brush, (w / 2 + 2) * k, pt(360f * frac, r), a)
+                    var d = 360f * frac + 6f
+                    while (d < 360f) { drawCircle(brush, 0.7f * k, pt(d, r), a); d += 6f }
+                }
+                ring(R - 2 * kk, maxOf(2f, 4 * kk), hr / 12f, hex(s.radarH))
+                ring(R - 9 * kk, maxOf(2f, 3 * kk), mn / 60f, hex(s.radarM))
+                val tb = br(hex(s.radarT))
+                val tr = R - 15 * kk
+                for (i in 0 until 60) {
+                    val age = (sec - i + 60) % 60
+                    if (age < 12) {
+                        val len = (3 + 8 * (1 - age / 12f)) * kk
+                        drawLine(tb, pt(i * 6f, tr - len), pt(i * 6f, tr), maxOf(1.5f, (if (age < 4) 3f else 2f) * kk) * k, StrokeCap.Round, alpha = a)
+                    } else if (i % 5 == 0) drawLine(tb, pt(i * 6f, tr - 4 * kk), pt(i * 6f, tr), maxOf(1.5f, 2 * kk) * k, alpha = a)
+                    else drawCircle(tb, 0.7f * k, pt(i * 6f, tr), a)
+                }
+                val r0 = R * 0.5f; val r1 = tr - 2
+                for (j in 6 downTo 1) drawLine(tb, pt(sec * 6f - j * 2.2f, r0), pt(sec * 6f - j * 2.2f, r1), 1f * k, alpha = a * (1f - j / 7f) * 0.6f)
+                drawLine(tb, pt(sec * 6f, r0), pt(sec * 6f, r1), maxOf(2f, 2 * kk) * k, StrokeCap.Round, alpha = a)
+                drawCircle(tb, maxOf(2f, 3 * kk) * k, pt(sec * 6f, r1), a)
+                val pr = R * (0.44f + 0.09f * (sec % 3))
+                var d = 0f
+                while (d < 360f) { drawArc(tb, d - 90f, 5f, false, Offset((cx - pr) * k, (cy - pr) * k), Size(2 * pr * k, 2 * pr * k), alpha = a, style = Stroke(1f * k)); d += 10f }
+                val big = tm.measure("%02d:%02d".format(h, m), TextStyle(fontSize = ((if (kk >= 0.75f) 26f else 16f) * 0.82f * k / density).sp, fontWeight = FontWeight.SemiBold))
+                val small = tm.measure("%02d".format(sec), TextStyle(fontSize = (16f * 0.82f * k / density).sp, fontWeight = FontWeight.SemiBold))
+                drawRes(big, b, c, a, Offset(o.x - big.size.width / 2f, (cy - 6 * kk) * k - big.size.height / 2f))
+                drawRes(small, b, c, a, Offset(o.x - small.size.width / 2f, (cy + 17 * kk) * k - small.size.height / 2f))
             }
             return Rect(cx - R - 3, cy - R - 3, cx + R + 3, cy + R + 3)
         }

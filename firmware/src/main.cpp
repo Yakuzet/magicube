@@ -25,7 +25,7 @@
 #include <algorithm>
 #include <new>
 
-static const char *FW_VERSION = "1.3.0";
+static const char *FW_VERSION = "1.4.0";
 static const char *DEVICE_NAME = "magicube";
 
 #define W 240
@@ -39,7 +39,7 @@ ESP8266HTTPUpdateServer updater;
 WiFiManager *wm = nullptr;          // sadece bağlanırken ayrılır
 
 // ---------------------------------------------------------------- ayarlar
-enum ClockStyle { ST_CLASSIC, ST_SEGMENT, ST_LED, ST_ANALOG, ST_STACKED, ST_COUNT };
+enum ClockStyle { ST_CLASSIC, ST_SEGMENT, ST_LED, ST_ANALOG, ST_STACKED, ST_RADAR, ST_COUNT };
 enum ColorMode { CM_SOLID, CM_RAINBOW, CM_NEON };
 enum ClockAnim { CA_NONE, CA_SLIDE, CA_GLITCH };
 
@@ -84,7 +84,8 @@ struct Settings {
   uint16_t alarmFlashMs = 250;    // alarmda beyaz/siyah değişim hızı
   uint16_t alarmDur = 60;         // alarm süresi (sn)
   uint8_t bgDim = 0;              // arka plan karartma %0..90 (saat/tarih/yazı etkilenmez)
-  uint8_t bgAnim = 3;             // resim değişimi: 0 yok, 1 araba, 2 sigara, 3 karışık
+  uint8_t bgAnim = 3;
+  uint32_t radarH = 0xFF3DCB, radarM = 0x8B5CFF, radarT = 0x3DF5FF;   // radar: saat yayı, dakika yayı, çentik/ışın             // resim değişimi: 0 yok, 1 araba, 2 sigara, 3 karışık
 } cfg;
 
 struct Alarm { uint8_t h, m, days; bool on; String label; };   // days: bit0=Pazar..bit6=Cmt, 0=bir kez
@@ -123,6 +124,8 @@ struct Layer {
 };
 enum { LY_CLOCK, LY_DATE, LY_TEXT, LY_COUNT };
 Layer L[LY_COUNT];
+int gRadD2[3] = {0, 0, 0};
+uint16_t gRadBE[3] = {0xF9F9, 0xFF8A, 0xBF3F};
 uint16_t gClockBE, gDateBE, gShadowBE, gTextBE;
 uint8_t *gDateMask = nullptr;       // sadece tarih açıkken ayrılır
 uint8_t *gTextMask = nullptr;       // sadece yazı varken ayrılır
@@ -273,6 +276,7 @@ void applyColors() {
   gTextBE = be16(rgb565(cfg.textColor));
   gShadowBE = be16(rgb565(cfg.shadowColor));
   setLayerColor(L[LY_CLOCK], cfg.clockColor, cfg.colorMode, cfg.clockAlpha);
+  gRadBE[0] = be16(rgb565(cfg.radarH)); gRadBE[1] = be16(rgb565(cfg.radarM)); gRadBE[2] = be16(rgb565(cfg.radarT));
   setLayerColor(L[LY_DATE], cfg.dateColor, cfg.dateMode, cfg.dateAlpha);
   setLayerColor(L[LY_TEXT], cfg.textColor, cfg.textMode, cfg.textAlpha);
   updateRainbow();
@@ -320,6 +324,7 @@ void settingsToJson(JsonObject o) {
   o["alarmDur"] = cfg.alarmDur;
   o["bgDim"] = cfg.bgDim;
   o["bgAnim"] = cfg.bgAnim;
+  o["radarH"] = colorToHex(cfg.radarH); o["radarM"] = colorToHex(cfg.radarM); o["radarT"] = colorToHex(cfg.radarT);
   JsonArray a = o["alarms"].to<JsonArray>();
   for (auto &al : alarms) {
     JsonObject j = a.add<JsonObject>();
@@ -378,6 +383,9 @@ void settingsFromJson(JsonObjectConst o) {
   if (o["alarmFlashMs"].is<int>()) cfg.alarmFlashMs = constrain(o["alarmFlashMs"].as<int>(), 60, 2000);
   if (o["alarmDur"].is<int>()) cfg.alarmDur = constrain(o["alarmDur"].as<int>(), 5, 600);
   if (o["bgDim"].is<int>()) cfg.bgDim = constrain(o["bgDim"].as<int>(), 0, 90);
+  if (o["radarH"].is<const char *>()) cfg.radarH = hexToColor(o["radarH"], cfg.radarH);
+  if (o["radarM"].is<const char *>()) cfg.radarM = hexToColor(o["radarM"], cfg.radarM);
+  if (o["radarT"].is<const char *>()) cfg.radarT = hexToColor(o["radarT"], cfg.radarT);
   if (o["bgAnim"].is<int>()) cfg.bgAnim = constrain(o["bgAnim"].as<int>(), 0, 3);
   if (o["alarms"].is<JsonArrayConst>()) {
     alarms.clear();
@@ -455,6 +463,14 @@ static inline uint8_t glowAt(const Layer &l, int x, int y) {
 }
 static inline void putA(uint16_t &px, uint16_t c, uint8_t a) { px = a >= 32 ? c : blendBE(px, c, a); }
 
+// Radar saat: renk merkeze uzaklığa göre (dış yay pembe, dakika yayı mor, çentik/ışın camgöbeği, rakamlar saat rengi)
+static inline uint16_t radarCol(int x, int y, uint16_t inner) {
+  const int dx = x - gCX, dy = y - gCY, d2 = dx * dx + dy * dy;
+  if (d2 >= gRadD2[0]) return gRadBE[0];
+  if (d2 >= gRadD2[1]) return gRadBE[1];
+  if (d2 >= gRadD2[2]) return gRadBE[2];
+  return inner;
+}
 static void overlayLayer(const Layer &l, bool isClock, uint16_t *px, int x0, int y, int w) {
   if (!l.on || !l.mask || l.bot < l.top) return;
   const bool glitch = isClock && gGlitch;
@@ -465,6 +481,7 @@ static void overlayLayer(const Layer &l, bool isClock, uint16_t *px, int x0, int
   const bool rainbow = !gForce && l.mode == CM_RAINBOW && gRainLUT;
   const uint16_t fc = gForce ? gForceBE : l.colBE;
   const uint16_t core = neon ? l.neonBE : fc;
+  const bool radar = isClock && !gForce && l.mode == CM_SOLID && cfg.clockStyle == ST_RADAR;
   const int my = y - l.y0;
   const int off = (glitch && my >= 0 && my < MASK_ROWS) ? gOffX[my] : 0;
   static const uint16_t MAGENTA_BE = 0x1FF8, CYAN_BE = 0xFF07;
@@ -472,7 +489,7 @@ static void overlayLayer(const Layer &l, bool isClock, uint16_t *px, int x0, int
     const int x = x0 + i;
     if (x < 0 || x >= W) continue;
     const int xm = x - off;
-    if (lAt(l, xm, y)) { putA(px[i], rainbow ? gRainLUT[x] : core, A); continue; }
+    if (lAt(l, xm, y)) { putA(px[i], rainbow ? gRainLUT[x] : (radar ? radarCol(x, y, core) : core), A); continue; }
     if (gForce) continue;
     if (glitch) {
       if (lAt(l, xm - 5, y)) { px[i] = MAGENTA_BE; continue; }
@@ -771,6 +788,81 @@ static void drawAnalog(TFT_eSprite &s, bool valid, const struct tm *t) {
   s.fillCircle(cx, cy, max(2.0f, 5 * k), 1);
 }
 
+// Radar stili (açılış animasyonu gibi): dış yay saat, iç yay dakika, dönen ışın saniye,
+// ışının arkasında sönen çentik izi ve her saniye büyüyen nabız halkası
+static void radarArc(TFT_eSprite &s, float cx, float cy, float r, float w, float frac, bool track) {
+  const float end = 360 * frac;
+  for (float a = 0; a <= end; a += 1.5f) {
+    const float rad = (a - 90) * DEG_TO_RAD;
+    s.fillCircle(cx + cosf(rad) * r, cy + sinf(rad) * r, w / 2, 1);
+  }
+  if (frac > 0) {   // uçta parlak düğme
+    const float rad = (end - 90) * DEG_TO_RAD;
+    s.fillCircle(cx + cosf(rad) * r, cy + sinf(rad) * r, w / 2 + 2, 1);
+  }
+  if (track)
+    for (float a = end + 6; a < 360; a += 6) {
+      const float rad = (a - 90) * DEG_TO_RAD;
+      s.drawPixel(cx + cosf(rad) * r, cy + sinf(rad) * r, 1);
+    }
+}
+static void drawRadar(TFT_eSprite &s, bool valid, const struct tm *t) {
+  const float k = min(cfg.clockSize, (uint8_t)100) / 100.0f;   // 160 satırlık maskeye sığsın
+  const float cx = gCX, cy = gCY - MASK_Y0, R = 76 * k;
+  gRadD2[0] = (int)((R - 5 * k) * (R - 5 * k));
+  gRadD2[1] = (int)((R - 12 * k) * (R - 12 * k));
+  gRadD2[2] = (int)((R * 0.4f) * (R * 0.4f));
+  const int sec = valid ? t->tm_sec : 0;
+  const float mn = valid ? t->tm_min + sec / 60.0f : 0, hr = valid ? (t->tm_hour % 12) + mn / 60.0f : 0;
+  radarArc(s, cx, cy, R - 2 * k, max(2.0f, 4 * k), hr / 12.0f, true);
+  radarArc(s, cx, cy, R - 9 * k, max(2.0f, 3 * k), mn / 60.0f, true);
+  // çentikler: ışının arkasında son 12 saniye uzun, sonra kısalıp sönüyor
+  const float tr = R - 15 * k;
+  for (int i = 0; i < 60; i++) {
+    const float a = (i * 6 - 90) * DEG_TO_RAD, ca = cosf(a), sa = sinf(a);
+    const int age = (sec - i + 60) % 60;
+    if (valid && age < 12) {
+      const float len = (3 + 8 * (1 - age / 12.0f)) * k;
+      thickLine(s, cx + ca * (tr - len), cy + sa * (tr - len), cx + ca * tr, cy + sa * tr, max(1.5f, (age < 4 ? 3 : 2) * k));
+    } else if (i % 5 == 0) {
+      thickLine(s, cx + ca * (tr - 4 * k), cy + sa * (tr - 4 * k), cx + ca * tr, cy + sa * tr, max(1.5f, 2 * k));
+    } else {
+      s.drawPixel(cx + ca * tr, cy + sa * tr, 1);
+    }
+  }
+  if (valid) {
+    // tarama ışını: önde dolu çizgi, arkada gittikçe seyrelen noktalı çizgiler
+    const float r0 = R * 0.5f, r1 = tr - 2;
+    for (int j = 0; j < 7; j++) {
+      const float a = (sec * 6 - j * 2.2f - 90) * DEG_TO_RAD, ca = cosf(a), sa = sinf(a);
+      const float stepR = j == 0 ? 1 : 1 + j;
+      for (float r = r0; r <= r1; r += stepR) s.drawPixel(cx + ca * r, cy + sa * r, 1);
+    }
+    {
+      const float a = (sec * 6 - 90) * DEG_TO_RAD;
+      thickLine(s, cx + cosf(a) * r0, cy + sinf(a) * r0, cx + cosf(a) * r1, cy + sinf(a) * r1, max(2.0f, 2 * k));
+      s.fillCircle(cx + cosf(a) * r1, cy + sinf(a) * r1, max(2.0f, 3 * k), 1);
+    }
+    // nabız halkası (kesik çizgi), her saniye bir adım büyür
+    const float pr = R * (0.44f + 0.09f * (sec % 3));
+    for (float a = 0; a < 360; a += 10)
+      for (float b = 0; b < 5; b += 1) {
+        const float rad = (a + b - 90) * DEG_TO_RAD;
+        s.drawPixel(cx + cosf(rad) * pr, cy + sinf(rad) * pr, 1);
+      }
+  }
+  // ortada saat:dakika ve saniye
+  s.setTextDatum(MC_DATUM);
+  s.setTextColor(1);
+  const int font = k >= 0.75f ? 4 : 2;
+  s.drawString(gCurHM, cx, cy - 6 * k, font);
+  if (valid) {
+    char ss[3]; snprintf(ss, sizeof(ss), "%02d", sec);
+    s.drawString(ss, cx, cy + 17 * k, 2);
+  }
+  s.setTextDatum(TL_DATUM);
+}
+
 // Klasik stil: hedef yüksekliğe ve genişliğe sığan en büyük fontu seç
 static void chooseClassic(TFT_eSprite &s, const char *str, float targetH) {
   static const uint8_t F[4] = {8, 6, 4, 2};
@@ -815,6 +907,8 @@ void buildMask(bool valid, const struct tm *t, float p) {
     const bool colonOn = !(cfg.blink && valid && (t->tm_sec & 1));
     if (st == ST_ANALOG) {
       drawAnalog(spr, valid, t);
+    } else if (st == ST_RADAR) {
+      drawRadar(spr, valid, t);
     } else if (st == ST_STACKED) {
       char a[3] = {gCurHM[0], gCurHM[1], 0}, bb[3] = {gCurHM[3], gCurHM[4], 0};
       char pa[3] = {gPrevHM[0], gPrevHM[1], 0}, pb[3] = {gPrevHM[3], gPrevHM[4], 0};
@@ -2392,8 +2486,9 @@ static void redrawLayer(const Layer &l) {
 static bool needsSecondTick() {
   if (anyRainbow()) return true;
   if (!cfg.showClock) return false;
-  if (cfg.showSec && cfg.clockStyle != ST_ANALOG && cfg.clockStyle != ST_STACKED) return true;
+  if (cfg.showSec && cfg.clockStyle != ST_ANALOG && cfg.clockStyle != ST_STACKED && cfg.clockStyle != ST_RADAR) return true;
   if (cfg.clockStyle == ST_ANALOG) return cfg.seconds;
+  if (cfg.clockStyle == ST_RADAR) return true;
   if (cfg.clockStyle == ST_STACKED) return false;
   return cfg.blink;
 }
@@ -2401,7 +2496,7 @@ static bool needsSecondTick() {
 void makeHM(bool valid, const struct tm *t, char *out) {
   if (valid) {
     const int hh = cfg.h24 ? t->tm_hour : ((t->tm_hour + 11) % 12 + 1);
-    if (cfg.showSec && cfg.clockStyle != ST_ANALOG && cfg.clockStyle != ST_STACKED)
+    if (cfg.showSec && cfg.clockStyle != ST_ANALOG && cfg.clockStyle != ST_STACKED && cfg.clockStyle != ST_RADAR)
       snprintf(out, 12, "%02d:%02d:%02d", hh, t->tm_min, t->tm_sec);
     else
       snprintf(out, 12, "%02d:%02d", hh, t->tm_min);
@@ -2411,7 +2506,7 @@ void makeHM(bool valid, const struct tm *t, char *out) {
 }
 
 void runTransition(bool valid, const struct tm *t) {
-  if (bgType == BG_GIF || cfg.clockStyle == ST_ANALOG) return;
+  if (bgType == BG_GIF || cfg.clockStyle == ST_ANALOG || cfg.clockStyle == ST_RADAR) return;
   if (cfg.clockAnim == CA_SLIDE) {
     for (int k = 1; k <= 6; k++) {
       buildMask(valid, t, k / 7.0f);

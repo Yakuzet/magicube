@@ -174,15 +174,28 @@ private fun ClockControls(state: AppState, s: CubeSettings) {
         NeonSlider("Boyut", "${s.clockSize}%", s.clockSize.toFloat(), 50f..150f) { v -> state.edit { it.copy(clockSize = (v / 5).roundToInt() * 5) } }
         if (s.clockStyle == 0 || s.clockStyle == 4) Text("Klasik stilde boyut hazır yazı tiplerine göre kademeli değişir.", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
         if (s.clockStyle == 3 && s.clockSize > 120) Text("Analog saat en çok %120 büyür.", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
+        if (s.clockStyle == 5 && s.clockSize > 100) Text("Radar saat en çok %100 büyür.", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
         NeonSwitchRow("Saati göster", s.showClock) { v -> state.edit { it.copy(showClock = v) } }
         NeonSwitchRow("24 saat", s.h24) { v -> state.edit { it.copy(h24 = v) } }
-        if (s.clockStyle != 3 && s.clockStyle != 4) {
+        if (s.clockStyle != 3 && s.clockStyle != 4 && s.clockStyle != 5) {
             NeonSwitchRow("Saniyeyi göster", s.showSec, "Saat 12:34:56 biçiminde") { v -> state.edit { it.copy(showSec = v) } }
             NeonSwitchRow("İki nokta yanıp sönsün", s.blink) { v -> state.edit { it.copy(blink = v) } }
         }
         if (s.clockStyle == 3) NeonSwitchRow("Saniye ibresi", s.seconds) { v -> state.edit { it.copy(seconds = v) } }
-        Text("Dakika geçişi", color = Neo.TextDim)
-        PillChoice(listOf(0 to "Yok", 1 to "Kayma", 2 to "Glitch"), s.clockAnim, { v -> state.edit { it.copy(clockAnim = v) } })
+        if (s.clockStyle != 3 && s.clockStyle != 5) {
+            Text("Dakika geçişi", color = Neo.TextDim)
+            PillChoice(listOf(0 to "Yok", 1 to "Kayma", 2 to "Glitch"), s.clockAnim, { v -> state.edit { it.copy(clockAnim = v) } })
+        }
+    }
+    if (s.clockStyle == 5) GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("Radar · renkler")
+        Text("Efekt Düz iken halkalar bu renklerle çizilir; ortadaki rakamlar saat rengini kullanır.", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
+        Text("Dış halka (saat)", color = Neo.TextDim)
+        ColorSwatches(s.radarH, "Saat halkası rengi") { c -> state.edit { it.copy(radarH = c) } }
+        Text("İç halka (dakika)", color = Neo.TextDim)
+        ColorSwatches(s.radarM, "Dakika halkası rengi") { c -> state.edit { it.copy(radarM = c) } }
+        Text("Işın ve çentikler (saniye)", color = Neo.TextDim)
+        ColorSwatches(s.radarT, "Işın rengi") { c -> state.edit { it.copy(radarT = c) } }
     }
     GlassCard(Modifier.fillMaxWidth()) {
         SectionTitle("Saat · görünüm")

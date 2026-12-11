@@ -46,6 +46,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -281,6 +291,8 @@ fun parseColor(hex: String): Int =
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ColorSwatches(value: String, label: String, onChange: (String) -> Unit) {
+    var picking by remember { mutableStateOf(false) }
+    val custom = SWATCHES.none { it.equals(value, ignoreCase = true) }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         SWATCHES.forEach { hex ->
             val on = hex.equals(value, ignoreCase = true)
@@ -295,7 +307,83 @@ fun ColorSwatches(value: String, label: String, onChange: (String) -> Unit) {
                     .background(Color(parseColor(hex)), CircleShape),
             )
         }
+        // özel renk: gökkuşağı halka, içinde seçili özel renk
+        Box(
+            Modifier
+                .size(46.dp)
+                .semantics { contentDescription = "$label: özel renk seç"; selected = custom }
+                .pressable { picking = true }
+                .border(if (custom) 3.dp else 2.dp, Brush.sweepGradient(listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red)), CircleShape)
+                .padding(if (custom) 6.dp else 5.dp)
+                .background(if (custom) Color(parseColor(value)) else Neo.Glass, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) { if (!custom) Text("+", color = Neo.Text, style = MaterialTheme.typography.titleLarge) }
     }
+    if (picking) ColorPickerDialog(value, label, onDismiss = { picking = false }) { picking = false; onChange(it) }
+}
+
+/** Ton, doygunluk ve parlaklıkla ya da onaltılık kodla renk seçimi. */
+@Composable
+fun ColorPickerDialog(initial: String, title: String, onDismiss: () -> Unit, onPick: (String) -> Unit) {
+    val hsv = remember {
+        FloatArray(3).also { android.graphics.Color.colorToHSV(parseColor(initial), it) }
+    }
+    var h by remember { mutableFloatStateOf(hsv[0]) }
+    var sat by remember { mutableFloatStateOf(hsv[1]) }
+    var v by remember { mutableFloatStateOf(hsv[2]) }
+    val cur = Color.hsv(h, sat, v)
+    val hex = "#%06X".format(0xFFFFFF and cur.toArgb())
+    var text by remember { mutableStateOf(hex) }
+    LaunchedEffect(hex) { if (!text.equals(hex, ignoreCase = true)) text = hex }
+
+    @Composable
+    fun gradSlider(name: String, valueText: String, value: Float, range: ClosedFloatingPointRange<Float>, track: Brush, onValue: (Float) -> Unit) {
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(name, Modifier.weight(1f), color = Neo.Text)
+                Text(valueText, color = Neo.Cyan, style = MaterialTheme.typography.titleSmall.copy(fontFamily = Neo.Mono))
+            }
+            Box(contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(50)).background(track))
+                Slider(
+                    value = value, onValueChange = onValue, valueRange = range,
+                    modifier = Modifier.semantics { contentDescription = name; stateDescription = valueText },
+                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.Transparent, inactiveTrackColor = Color.Transparent),
+                )
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Neo.Surface,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(16.dp)).background(cur).border(1.dp, Color(0x44FFFFFF), RoundedCornerShape(16.dp)))
+                gradSlider("Ton", "${h.toInt()}°", h, 0f..360f, Brush.horizontalGradient((0..6).map { Color.hsv(it * 60f % 360f, 1f, 1f) }.let { it.dropLast(1) + Color.hsv(0f, 1f, 1f) })) { h = it }
+                gradSlider("Doygunluk", "${(sat * 100).toInt()}%", sat, 0f..1f, Brush.horizontalGradient(listOf(Color.hsv(h, 0f, v), Color.hsv(h, 1f, v)))) { sat = it }
+                gradSlider("Parlaklık", "${(v * 100).toInt()}%", v, 0f..1f, Brush.horizontalGradient(listOf(Color.Black, Color.hsv(h, sat, 1f)))) { v = it }
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { t ->
+                        text = t.uppercase().take(7)
+                        val c = parseColor(if (text.startsWith("#")) text else "#$text")
+                        if (Regex("#?[0-9A-F]{6}").matches(text) && c != -1) {
+                            val out = FloatArray(3); android.graphics.Color.colorToHSV(c, out)
+                            h = out[0]; sat = out[1]; v = out[2]
+                        }
+                    },
+                    label = { Text("Renk kodu") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Neo.Cyan, unfocusedBorderColor = Color(0x44FFFFFF), cursorColor = Neo.Cyan),
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = { onPick(hex) }) { Text("Seç", color = Neo.Cyan) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Vazgeç", color = Neo.Text) } },
+    )
 }
 
 fun formatBytes(b: Long): String = when {
