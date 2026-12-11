@@ -1,7 +1,13 @@
 package com.magicube.app
 
 import android.app.TimePickerDialog
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -69,56 +75,105 @@ private val fieldColors @Composable get() = OutlinedTextFieldDefaults.colors(
 
 // ───────────────────────── Saat sekmesi ─────────────────────────
 
+private fun moved(b: CubeSettings, el: Int, dx: Int, dy: Int): CubeSettings = when (el) {
+    EL_CLOCK -> b.copy(posX = (b.posX + dx).coerceIn(-120, 120), posY = (b.posY + dy).coerceIn(-100, 140))
+    EL_DATE -> b.copy(dateX = (b.dateX + dx).coerceIn(0, 240), dateY = (b.dateY + dy).coerceIn(0, 240))
+    else -> b.copy(textX = (b.textX + dx).coerceIn(0, 240), textY = (b.textY + dy).coerceIn(0, 240))
+}
+
+private fun resetPos(b: CubeSettings, el: Int): CubeSettings = when (el) {
+    EL_CLOCK -> b.copy(posX = 0, posY = 0)
+    EL_DATE -> b.copy(dateX = 120, dateY = 172)
+    else -> b.copy(textX = 120, textY = 18)
+}
+
+private val SIZE_NAMES = listOf(1 to "Küçük", 2 to "Orta", 3 to "Büyük", 4 to "Dev")
+private val FONT_NAMES = listOf(0 to "Modern", 1 to "Retro")
+private val MODE_NAMES = listOf(0 to "Düz", 1 to "Gökkuşağı", 2 to "Neon")
+
+/** Renk, efekt ve saydamlık: her öğe için ayrı. */
+@Composable
+private fun LookControls(name: String, mode: Int, color: String, alpha: Int, onMode: (Int) -> Unit, onColor: (String) -> Unit, onAlpha: (Int) -> Unit) {
+    Text("Efekt", color = Neo.TextDim)
+    PillChoice(MODE_NAMES, mode, onMode)
+    Text("Renk", color = Neo.TextDim)
+    ColorSwatches(color, "$name rengi", onColor)
+    NeonSlider("Saydamlık", "$alpha%", alpha.toFloat(), 10f..100f) { onAlpha(it.toInt()) }
+}
+
 @Composable
 fun ClockTab(state: AppState, s: CubeSettings) {
-    // önizleme: saati parmakla sürükleyerek konumla
-    var dx by remember { mutableStateOf(0f) }
-    var dy by remember { mutableStateOf(0f) }
-    val shown = s.copy(posX = (s.posX + dx).roundToInt().coerceIn(-40, 40), posY = (s.posY + dy).roundToInt().coerceIn(-40, 40))
+    var el by rememberSaveable { mutableIntStateOf(EL_CLOCK) }
+    var dragEl by remember { mutableIntStateOf(-1) }
+    var dx by remember { mutableFloatStateOf(0f) }
+    var dy by remember { mutableFloatStateOf(0f) }
+    val shown = if (dragEl >= 0) moved(s, dragEl, dx.roundToInt(), dy.roundToInt()) else s
+
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        CubeFrame(Modifier.fillMaxWidth(0.78f)) {
+        CubeFrame(Modifier.fillMaxWidth(0.82f)) {
             CubePreview(
                 shown, currentBg(state), Modifier.fillMaxSize(),
-                onDrag = { x, y -> dx += x; dy += y },
+                selected = el,
+                onSelect = { el = it },
+                onDrag = { e, x, y -> if (dragEl != e) { dragEl = e; dx = 0f; dy = 0f }; dx += x; dy += y },
                 onDragEnd = {
-                    val nx = shown.posX; val ny = shown.posY
-                    dx = 0f; dy = 0f
-                    state.edit { it.copy(posX = nx, posY = ny) }
+                    val e = dragEl; val ix = dx.roundToInt(); val iy = dy.roundToInt()
+                    dragEl = -1; dx = 0f; dy = 0f
+                    if (e >= 0) state.edit { moved(it, e, ix, iy) }
                 },
             )
         }
     }
+    Text("Öğeye dokunup sürükle: saat, tarih ve yazı ayrı ayrı taşınır.", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
+
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("Saati önizlemede sürükleyerek taşı", Modifier.weight(1f), color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
-        if (s.posX != 0 || s.posY != 0) {
-            NeonButton("Ortala", icon = Icons.Default.CenterFocusStrong, subtle = true) { state.edit { it.copy(posX = 0, posY = 0) } }
+        PillChoice(ELEMENT_NAMES.indices.map { it to ELEMENT_NAMES[it] }, el, { el = it }, Modifier.weight(1f))
+        IconButton(onClick = { state.edit { resetPos(it, el) } }) {
+            Icon(Icons.Default.CenterFocusStrong, "${ELEMENT_NAMES[el]} konumunu sıfırla", tint = Neo.Cyan)
         }
     }
 
+    AnimatedContent(
+        targetState = el,
+        transitionSpec = { (fadeIn(tween(250)) + slideInVertically(tween(300)) { it / 12 }) togetherWith fadeOut(tween(150)) },
+        label = "el",
+    ) { e ->
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            when (e) {
+                EL_CLOCK -> ClockControls(state, s)
+                EL_DATE -> DateControls(state, s)
+                else -> TextControls(state, s)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClockControls(state: AppState, s: CubeSettings) {
     GlassCard(Modifier.fillMaxWidth()) {
-        SectionTitle("Stil")
+        SectionTitle("Saat · stil")
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             STYLE_NAMES.forEachIndexed { i, name ->
                 val on = s.clockStyle == i
                 val border by animateColorAsState(if (on) Neo.Cyan else Color(0x22FFFFFF), tween(250), label = "b")
                 Column(
                     Modifier
-                        .width(104.dp)
+                        .width(96.dp)
                         .semantics { selected = on; contentDescription = "$name stili" }
                         .pressable(role = Role.RadioButton) { state.edit { it.copy(clockStyle = i) } },
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Box(
-                        Modifier.size(104.dp).clip(RoundedCornerShape(18.dp))
-                            .border(if (on) 3.dp else 1.dp, border, RoundedCornerShape(18.dp)),
-                    ) {
-                        CubePreview(s.copy(clockStyle = i, posX = 0, posY = 0, text = ""), null, Modifier.fillMaxSize(), live = false)
+                    Box(Modifier.size(96.dp).clip(RoundedCornerShape(18.dp)).border(if (on) 3.dp else 1.dp, border, RoundedCornerShape(18.dp))) {
+                        CubePreview(s.copy(clockStyle = i, posX = 0, posY = 0, clockSize = 100, text = "", dateOn = false), null, Modifier.fillMaxSize(), live = false)
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(name, color = if (on) Neo.Cyan else Neo.Text, style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
+        NeonSlider("Boyut", "${s.clockSize}%", s.clockSize.toFloat(), 50f..150f) { v -> state.edit { it.copy(clockSize = (v / 5).roundToInt() * 5) } }
+        if (s.clockStyle == 0 || s.clockStyle == 4) Text("Klasik stilde boyut hazır yazı tiplerine göre kademeli değişir.", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
+        if (s.clockStyle == 3 && s.clockSize > 120) Text("Analog saat en çok %120 büyür.", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
         NeonSwitchRow("Saati göster", s.showClock) { v -> state.edit { it.copy(showClock = v) } }
         NeonSwitchRow("24 saat", s.h24) { v -> state.edit { it.copy(h24 = v) } }
         if (s.clockStyle != 3 && s.clockStyle != 4) {
@@ -126,29 +181,48 @@ fun ClockTab(state: AppState, s: CubeSettings) {
             NeonSwitchRow("İki nokta yanıp sönsün", s.blink) { v -> state.edit { it.copy(blink = v) } }
         }
         if (s.clockStyle == 3) NeonSwitchRow("Saniye ibresi", s.seconds) { v -> state.edit { it.copy(seconds = v) } }
-    }
-
-    GlassCard(Modifier.fillMaxWidth()) {
-        SectionTitle("Renk ve efekt")
-        PillChoice(listOf(0 to "Düz", 1 to "Gökkuşağı", 2 to "Neon"), s.colorMode, { v -> state.edit { it.copy(colorMode = v) } })
-        Text("Saat rengi", color = Neo.TextDim)
-        ColorSwatches(s.clockColor, "Saat rengi") { c -> state.edit { it.copy(clockColor = c) } }
-        Text("Tarih rengi", color = Neo.TextDim)
-        ColorSwatches(s.dateColor, "Tarih rengi") { c -> state.edit { it.copy(dateColor = c) } }
-        NeonSlider("Saydamlık", "${s.clockAlpha}%", s.clockAlpha.toFloat(), 10f..100f) { v -> state.edit { it.copy(clockAlpha = v.toInt()) } }
-        NeonSwitchRow("Gölge", s.shadow) { v -> state.edit { it.copy(shadow = v) } }
         Text("Dakika geçişi", color = Neo.TextDim)
         PillChoice(listOf(0 to "Yok", 1 to "Kayma", 2 to "Glitch"), s.clockAnim, { v -> state.edit { it.copy(clockAnim = v) } })
     }
-
     GlassCard(Modifier.fillMaxWidth()) {
-        SectionTitle("Ekrana yazı")
-        var text by remember(s.text) { mutableStateOf(s.text) }
+        SectionTitle("Saat · görünüm")
+        LookControls("Saat", s.colorMode, s.clockColor, s.clockAlpha,
+            { v -> state.edit { it.copy(colorMode = v) } }, { c -> state.edit { it.copy(clockColor = c) } }, { v -> state.edit { it.copy(clockAlpha = v) } })
+        NeonSwitchRow("Gölge", s.shadow, "Saat, tarih ve yazının hepsine uygulanır") { v -> state.edit { it.copy(shadow = v) } }
+    }
+}
+
+@Composable
+private fun DateControls(state: AppState, s: CubeSettings) {
+    val cal = remember { Calendar.getInstance() }
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("Tarih · stil")
+        NeonSwitchRow("Tarihi göster", s.dateOn) { v -> state.edit { it.copy(dateOn = v) } }
+        Text("Biçim", color = Neo.TextDim)
+        PillChoice((0..4).map { it to formatDate(it, cal) }, s.dateFmt, { v -> state.edit { it.copy(dateFmt = v) } })
+        Text("Yazı tipi", color = Neo.TextDim)
+        PillChoice(FONT_NAMES, s.dateFont, { v -> state.edit { it.copy(dateFont = v) } })
+        Text("Boyut", color = Neo.TextDim)
+        PillChoice(SIZE_NAMES, s.dateSize, { v -> state.edit { it.copy(dateSize = v) } })
+    }
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("Tarih · görünüm")
+        LookControls("Tarih", s.dateMode, s.dateColor, s.dateAlpha,
+            { v -> state.edit { it.copy(dateMode = v) } }, { c -> state.edit { it.copy(dateColor = c) } }, { v -> state.edit { it.copy(dateAlpha = v) } })
+    }
+}
+
+@Composable
+private fun TextControls(state: AppState, s: CubeSettings) {
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("Yazı · içerik")
+        var text by remember { mutableStateOf(s.text) }
         OutlinedTextField(
             value = text,
             onValueChange = { v ->
                 text = v.take(40)
-                state.edit { it.copy(text = toCubeAscii(text)) }
+                val t = toCubeAscii(text)
+                state.edit { it.copy(text = t) }
             },
             label = { Text("Yazı (en çok 40 harf)") },
             supportingText = { Text("Türkçe harfler küpte ç→c, ş→s gibi gösterilir · ${text.length}/40") },
@@ -156,8 +230,16 @@ fun ClockTab(state: AppState, s: CubeSettings) {
             modifier = Modifier.fillMaxWidth(),
             colors = fieldColors,
         )
-        PillChoice(listOf(0 to "Üstte", 1 to "Altta"), s.textPos, { v -> state.edit { it.copy(textPos = v) } })
-        ColorSwatches(s.textColor, "Yazı rengi") { c -> state.edit { it.copy(textColor = c) } }
+        Text("Yazı tipi", color = Neo.TextDim)
+        PillChoice(FONT_NAMES, s.textFont, { v -> state.edit { it.copy(textFont = v) } })
+        Text("Boyut", color = Neo.TextDim)
+        PillChoice(SIZE_NAMES, s.textSize, { v -> state.edit { it.copy(textSize = v) } })
+        Text("Sığmayan yazı küpte otomatik küçülür.", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
+    }
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("Yazı · görünüm")
+        LookControls("Yazı", s.textMode, s.textColor, s.textAlpha,
+            { v -> state.edit { it.copy(textMode = v) } }, { c -> state.edit { it.copy(textColor = c) } }, { v -> state.edit { it.copy(textAlpha = v) } })
     }
 }
 

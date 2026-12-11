@@ -25,7 +25,7 @@
 #include <algorithm>
 #include <new>
 
-static const char *FW_VERSION = "1.1.0";
+static const char *FW_VERSION = "1.2.0";
 static const char *DEVICE_NAME = "magicube";
 
 #define W 240
@@ -68,10 +68,19 @@ struct Settings {
   uint8_t nightBri = 10;          // 0..100
   uint8_t clockAlpha = 100;       // saat opaklığı 10..100
   bool showSec = false;           // dijital saatte saniye
-  int8_t posX = 0, posY = 0;      // saat bloğunun kayması (-40..40)
+  int16_t posX = 0, posY = 0;     // saat merkezinin kayması (120,100 noktasına göre)
+  uint8_t clockSize = 100;        // saat boyutu %50..150
+  bool dateOn = true;             // tarih ayrı bir katman
+  int16_t dateX = 120, dateY = 172;   // tarih merkezi
+  uint8_t dateSize = 2;           // 1..4
+  uint8_t dateFont = 0;           // 0 modern, 1 retro (piksel)
+  uint8_t dateFmt = 0;            // 0 "Paz 11.12.2026" 1 "11.12.2026" 2 "Paz 11.12" 3 "11 Aralik" 4 "Persembe"
+  uint8_t dateMode = CM_SOLID, dateAlpha = 100;
   String text = "";               // ekrana ek yazı (ASCII)
-  uint8_t textPos = 0;            // 0 = üst, 1 = alt
+  int16_t textX = 120, textY = 18;    // yazı merkezi
+  uint8_t textSize = 2, textFont = 0;
   uint32_t textColor = 0xFFFFFF;
+  uint8_t textMode = CM_SOLID, textAlpha = 100;
   uint16_t alarmFlashMs = 250;    // alarmda beyaz/siyah değişim hızı
   uint16_t alarmDur = 60;         // alarm süresi (sn)
 } cfg;
@@ -96,20 +105,30 @@ bool servicesUp = false;
 uint32_t ipScreenUntil = 0;
 uint32_t saveAt = 0;
 
-int MASK_Y0 = 40;                   // saat bloğunun üstü (posY ile kayar)
-int gPosX = 0;
+#define CLOCK_CY 100                // saatin varsayılan merkez satırı
+int MASK_Y0 = 20;                   // saat maskesinin ekrandaki ilk satırı
+int gCX = W / 2, gCY = CLOCK_CY;    // saat merkezi
 #define MASK_ROWS 160
-uint8_t gMask[MASK_ROWS * W / 8];   // saat+tarih maskesi (1 bit/piksel), satır 40..199
-int gMaskY0 = H, gMaskY1 = -1, gDateY = H;
-uint16_t gClockBE, gDateBE, gShadowBE, gNeonClockBE, gNeonDateBE, gTextBE;
-#define TEXT_ROWS 28
+uint8_t gMask[MASK_ROWS * W / 8];   // saat maskesi (1 bit/piksel)
+// Ekrana bindirilen katman: tam genişlik, 'rows' satırlık 1-bit maske
+struct Layer {
+  uint8_t *mask = nullptr;
+  int y0 = 0, rows = 0;             // maskenin ekrandaki yeri
+  int top = H, bot = -1;            // mürekkepli satırlar (ekran koordinatı)
+  uint16_t colBE = 0xFFFF, neonBE = 0xFFFF;
+  uint8_t mode = CM_SOLID, alpha = 100;
+  bool on = false;
+};
+enum { LY_CLOCK, LY_DATE, LY_TEXT, LY_COUNT };
+Layer L[LY_COUNT];
+uint16_t gClockBE, gDateBE, gShadowBE, gTextBE;
+uint8_t *gDateMask = nullptr;       // sadece tarih açıkken ayrılır
 uint8_t *gTextMask = nullptr;       // sadece yazı varken ayrılır
-bool gTextOn = false;
-int gTextY = 4;
+String gDateStr = "\x01";           // son çizilen tarih
 String gTextOverride;               // alarm sırasında etiket
 bool gForce = false;                // alarm: tek renk zorla
 uint16_t gForceBE = 0;
-uint16_t *gRainLUT = nullptr;       // gökkuşağı modu: sütun başına renk (big-endian), sadece o modda ayrılır
+uint16_t *gRainLUT = nullptr;       // gökkuşağı: sütun başına renk (big-endian), sadece gerekince ayrılır
 float gHue = 0;
 bool gGlitch = false;
 int8_t gOffX[MASK_ROWS];
@@ -218,20 +237,30 @@ void applyOrientation() {
   }
 }
 
+static bool rainbowUsed() {
+  return cfg.colorMode == CM_RAINBOW || cfg.dateMode == CM_RAINBOW || cfg.textMode == CM_RAINBOW;
+}
 void updateRainbow() {
-  if (cfg.colorMode != CM_RAINBOW) { free(gRainLUT); gRainLUT = nullptr; return; }
+  if (!rainbowUsed()) { free(gRainLUT); gRainLUT = nullptr; return; }
   if (!gRainLUT) gRainLUT = (uint16_t *)malloc(W * 2);
   if (!gRainLUT) return;
   for (int x = 0; x < W; x++) gRainLUT[x] = be16(hsv565(gHue + x * 1.3f, 0.85f, 1.0f));
 }
+static void setLayerColor(Layer &l, uint32_t rgb, uint8_t mode, uint8_t alpha) {
+  const uint16_t c = rgb565(rgb);
+  l.colBE = be16(c);
+  l.neonBE = be16(blend565(c, 0xFFFF, 20));   // neon: beyaza yakın çekirdek
+  l.mode = mode;
+  l.alpha = alpha;
+}
 void applyColors() {
-  const uint16_t c = rgb565(cfg.clockColor), d = rgb565(cfg.dateColor);
-  gClockBE = be16(c);
-  gDateBE = be16(d);
-  gShadowBE = be16(rgb565(cfg.shadowColor));
-  gNeonClockBE = be16(blend565(c, 0xFFFF, 20));   // neon: beyaza yakın çekirdek
-  gNeonDateBE = be16(blend565(d, 0xFFFF, 20));
+  gClockBE = be16(rgb565(cfg.clockColor));
+  gDateBE = be16(rgb565(cfg.dateColor));
   gTextBE = be16(rgb565(cfg.textColor));
+  gShadowBE = be16(rgb565(cfg.shadowColor));
+  setLayerColor(L[LY_CLOCK], cfg.clockColor, cfg.colorMode, cfg.clockAlpha);
+  setLayerColor(L[LY_DATE], cfg.dateColor, cfg.dateMode, cfg.dateAlpha);
+  setLayerColor(L[LY_TEXT], cfg.textColor, cfg.textMode, cfg.textAlpha);
   updateRainbow();
 }
 
@@ -263,9 +292,16 @@ void settingsToJson(JsonObject o) {
   o["showSec"] = cfg.showSec;
   o["posX"] = cfg.posX;
   o["posY"] = cfg.posY;
+  o["clockSize"] = cfg.clockSize;
+  o["dateOn"] = cfg.dateOn;
+  o["dateX"] = cfg.dateX; o["dateY"] = cfg.dateY;
+  o["dateSize"] = cfg.dateSize; o["dateFont"] = cfg.dateFont; o["dateFmt"] = cfg.dateFmt;
+  o["dateMode"] = cfg.dateMode; o["dateAlpha"] = cfg.dateAlpha;
   o["text"] = cfg.text;
-  o["textPos"] = cfg.textPos;
+  o["textX"] = cfg.textX; o["textY"] = cfg.textY;
+  o["textSize"] = cfg.textSize; o["textFont"] = cfg.textFont;
   o["textColor"] = colorToHex(cfg.textColor);
+  o["textMode"] = cfg.textMode; o["textAlpha"] = cfg.textAlpha;
   o["alarmFlashMs"] = cfg.alarmFlashMs;
   o["alarmDur"] = cfg.alarmDur;
   JsonArray a = o["alarms"].to<JsonArray>();
@@ -299,14 +335,29 @@ void settingsFromJson(JsonObjectConst o) {
   if (o["nightBri"].is<int>()) cfg.nightBri = constrain(o["nightBri"].as<int>(), 0, 100);
   if (o["clockAlpha"].is<int>()) cfg.clockAlpha = constrain(o["clockAlpha"].as<int>(), 10, 100);
   if (o["showSec"].is<bool>()) cfg.showSec = o["showSec"];
-  if (o["posX"].is<int>()) cfg.posX = constrain(o["posX"].as<int>(), -40, 40);
-  if (o["posY"].is<int>()) cfg.posY = constrain(o["posY"].as<int>(), -40, 40);
+  if (o["posX"].is<int>()) cfg.posX = constrain(o["posX"].as<int>(), -120, 120);
+  if (o["posY"].is<int>()) cfg.posY = constrain(o["posY"].as<int>(), -100, 140);
+  if (o["clockSize"].is<int>()) cfg.clockSize = constrain(o["clockSize"].as<int>(), 50, 150);
+  if (o["dateOn"].is<bool>()) cfg.dateOn = o["dateOn"];
+  if (o["dateX"].is<int>()) cfg.dateX = constrain(o["dateX"].as<int>(), 0, W);
+  if (o["dateY"].is<int>()) cfg.dateY = constrain(o["dateY"].as<int>(), 0, H);
+  if (o["dateSize"].is<int>()) cfg.dateSize = constrain(o["dateSize"].as<int>(), 1, 4);
+  if (o["dateFont"].is<int>()) cfg.dateFont = constrain(o["dateFont"].as<int>(), 0, 1);
+  if (o["dateFmt"].is<int>()) cfg.dateFmt = constrain(o["dateFmt"].as<int>(), 0, 4);
+  if (o["dateMode"].is<int>()) cfg.dateMode = constrain(o["dateMode"].as<int>(), 0, 2);
+  if (o["dateAlpha"].is<int>()) cfg.dateAlpha = constrain(o["dateAlpha"].as<int>(), 10, 100);
+  if (o["textX"].is<int>()) cfg.textX = constrain(o["textX"].as<int>(), 0, W);
+  if (o["textY"].is<int>()) cfg.textY = constrain(o["textY"].as<int>(), 0, H);
+  else if (o["textPos"].is<int>()) cfg.textY = o["textPos"].as<int>() ? H - 18 : 18;   // eski ayar
+  if (o["textSize"].is<int>()) cfg.textSize = constrain(o["textSize"].as<int>(), 1, 4);
+  if (o["textFont"].is<int>()) cfg.textFont = constrain(o["textFont"].as<int>(), 0, 1);
+  if (o["textMode"].is<int>()) cfg.textMode = constrain(o["textMode"].as<int>(), 0, 2);
+  if (o["textAlpha"].is<int>()) cfg.textAlpha = constrain(o["textAlpha"].as<int>(), 10, 100);
   if (o["text"].is<const char *>()) {
     String t = o["text"].as<const char *>(), c;
     for (size_t i = 0; i < t.length() && c.length() < 40; i++) if (t[i] >= 32 && t[i] < 127) c += t[i];
     cfg.text = c;
   }
-  if (o["textPos"].is<int>()) cfg.textPos = o["textPos"].as<int>() ? 1 : 0;
   if (o["textColor"].is<const char *>()) cfg.textColor = hexToColor(o["textColor"], cfg.textColor);
   if (o["alarmFlashMs"].is<int>()) cfg.alarmFlashMs = constrain(o["alarmFlashMs"].as<int>(), 60, 2000);
   if (o["alarmDur"].is<int>()) cfg.alarmDur = constrain(o["alarmDur"].as<int>(), 5, 600);
@@ -371,87 +422,178 @@ String sanitizeName(String n) {
 }
 
 // ---------------------------------------------------------------- saat maskesi ve bindirme
-static inline bool maskAt(int x, int y) {
-  y -= MASK_Y0;
-  if ((unsigned)y >= MASK_ROWS || (unsigned)x >= W) return false;
-  return gMask[y * (W / 8) + (x >> 3)] & (0x80 >> (x & 7));
+static inline bool lAt(const Layer &l, int x, int y) {
+  y -= l.y0;
+  if ((unsigned)y >= (unsigned)l.rows || (unsigned)x >= W) return false;
+  return l.mask[y * (W / 8) + (x >> 3)] & (0x80 >> (x & 7));
 }
 // neon parıltısı: 2 = yakın, 1 = uzak, 0 = yok
-static inline uint8_t glowAt(int x, int y) {
-  if (maskAt(x - 2, y) || maskAt(x + 2, y) || maskAt(x, y - 2) || maskAt(x, y + 2) ||
-      maskAt(x - 1, y - 1) || maskAt(x + 1, y + 1) || maskAt(x + 1, y - 1) || maskAt(x - 1, y + 1)) return 2;
-  if (maskAt(x - 4, y) || maskAt(x + 4, y) || maskAt(x, y - 4) || maskAt(x, y + 4) ||
-      maskAt(x - 3, y - 3) || maskAt(x + 3, y + 3) || maskAt(x + 3, y - 3) || maskAt(x - 3, y + 3)) return 1;
+static inline uint8_t glowAt(const Layer &l, int x, int y) {
+  if (lAt(l, x - 2, y) || lAt(l, x + 2, y) || lAt(l, x, y - 2) || lAt(l, x, y + 2) ||
+      lAt(l, x - 1, y - 1) || lAt(l, x + 1, y + 1) || lAt(l, x + 1, y - 1) || lAt(l, x - 1, y + 1)) return 2;
+  if (lAt(l, x - 4, y) || lAt(l, x + 4, y) || lAt(l, x, y - 4) || lAt(l, x, y + 4) ||
+      lAt(l, x - 3, y - 3) || lAt(l, x + 3, y + 3) || lAt(l, x + 3, y - 3) || lAt(l, x - 3, y + 3)) return 1;
   return 0;
-}
-static inline int overlayPad() { return cfg.colorMode == CM_NEON ? 4 : (gGlitch ? 6 : SH); }
-static inline bool textAt(int x, int y) {
-  y -= gTextY;
-  if ((unsigned)y >= TEXT_ROWS || (unsigned)x >= W) return false;
-  return gTextMask[y * (W / 8) + (x >> 3)] & (0x80 >> (x & 7));
 }
 static inline void putA(uint16_t &px, uint16_t c, uint8_t a) { px = a >= 32 ? c : blendBE(px, c, a); }
 
-// Bir satır pikselin (big-endian RGB565) üstüne yazı + saat/tarih bindirir
-static void overlayLine(uint16_t *px, int x0, int y, int w) {
-  const uint8_t A = gForce ? 32 : (cfg.clockAlpha * 32 + 50) / 100;
-  // ek yazı
-  if (gTextOn && y >= gTextY && y < gTextY + TEXT_ROWS + SH) {
-    const uint16_t tc = gForce ? gForceBE : gTextBE;
-    for (int i = 0; i < w; i++) {
-      const int x = x0 + i;
-      if (textAt(x, y)) putA(px[i], tc, A);
-      else if (!gForce && cfg.shadow && textAt(x - SH, y - SH)) putA(px[i], gShadowBE, A);
-    }
-  }
-  const int pad = overlayPad();
-  if (gMaskY1 < gMaskY0 || y < gMaskY0 - pad || y > gMaskY1 + pad || y >= H) return;
-  const bool isDate = y >= gDateY;
-  const bool neon = !gForce && cfg.colorMode == CM_NEON;
-  const bool rainbow = !gForce && cfg.colorMode == CM_RAINBOW && !isDate && gRainLUT;
-  const uint16_t fc = gForce ? gForceBE : (isDate ? gDateBE : gClockBE);
-  const uint16_t core = neon ? (isDate ? gNeonDateBE : gNeonClockBE) : fc;
-  const int my = y - MASK_Y0;
-  const int off = (gGlitch && my >= 0 && my < MASK_ROWS) ? gOffX[my] : 0;
+static void overlayLayer(const Layer &l, bool isClock, uint16_t *px, int x0, int y, int w) {
+  if (!l.on || !l.mask || l.bot < l.top) return;
+  const bool glitch = isClock && gGlitch;
+  const int pad = l.mode == CM_NEON ? 4 : (glitch ? 6 : SH);
+  if (y < l.top - pad || y > l.bot + pad) return;
+  const uint8_t A = gForce ? 32 : (l.alpha * 32 + 50) / 100;
+  const bool neon = !gForce && l.mode == CM_NEON;
+  const bool rainbow = !gForce && l.mode == CM_RAINBOW && gRainLUT;
+  const uint16_t fc = gForce ? gForceBE : l.colBE;
+  const uint16_t core = neon ? l.neonBE : fc;
+  const int my = y - l.y0;
+  const int off = (glitch && my >= 0 && my < MASK_ROWS) ? gOffX[my] : 0;
   static const uint16_t MAGENTA_BE = 0x1FF8, CYAN_BE = 0xFF07;
   for (int i = 0; i < w; i++) {
     const int x = x0 + i;
     if (x < 0 || x >= W) continue;
     const int xm = x - off;
-    if (maskAt(xm, y)) { putA(px[i], rainbow ? gRainLUT[x] : core, A); continue; }
+    if (lAt(l, xm, y)) { putA(px[i], rainbow ? gRainLUT[x] : core, A); continue; }
     if (gForce) continue;
-    if (gGlitch) {
-      if (maskAt(xm - 5, y)) { px[i] = MAGENTA_BE; continue; }
-      if (maskAt(xm + 5, y)) { px[i] = CYAN_BE; continue; }
+    if (glitch) {
+      if (lAt(l, xm - 5, y)) { px[i] = MAGENTA_BE; continue; }
+      if (lAt(l, xm + 5, y)) { px[i] = CYAN_BE; continue; }
     }
     if (neon) {
-      const uint8_t g = glowAt(xm, y);
+      const uint8_t g = glowAt(l, xm, y);
       if (g) px[i] = blendBE(px[i], rainbow ? gRainLUT[x] : fc, (g == 2 ? 22 : 11) * A / 32);
       continue;
     }
-    if (cfg.shadow && maskAt(xm - SH, y - SH)) putA(px[i], gShadowBE, A);
+    if (cfg.shadow && lAt(l, xm - SH, y - SH)) putA(px[i], gShadowBE, A);
   }
+}
+
+// Bir satır pikselin (big-endian RGB565) üstüne tarih, yazı ve saati bindirir
+static void overlayLine(uint16_t *px, int x0, int y, int w) {
+  if (y < 0 || y >= H) return;
+  overlayLayer(L[LY_DATE], false, px, x0, y, w);
+  overlayLayer(L[LY_TEXT], false, px, x0, y, w);
+  overlayLayer(L[LY_CLOCK], true, px, x0, y, w);
+}
+
+// Hazır bir arabelleğe doğrudan çizen 1-bit sprite (ayrıca bellek ayırmaz)
+class MaskSprite : public TFT_eSprite {
+ public:
+  MaskSprite() : TFT_eSprite(&tft) { setColorDepth(1); }
+  ~MaskSprite() { detach(); }
+  void attach(uint8_t *buf, int w, int h) {
+    _iwidth = _dwidth = _bitwidth = w;
+    _iheight = _dheight = h;
+    cursor_x = cursor_y = 0;
+    _sx = _sy = 0; _sw = w; _sh = h; _scolor = 0;
+    _img8 = _img8_1 = _img8_2 = buf;
+    _img = (uint16_t *)buf; _img4 = buf;
+    _created = true;
+    rotation = 0;
+    setViewport(0, 0, w, h);
+    setPivot(w / 2, h / 2);
+    setTextColor(1);
+    setTextSize(1);
+  }
+  void detach() {
+    _created = false;
+    _img8 = _img8_1 = _img8_2 = nullptr; _img = nullptr; _img4 = nullptr;
+  }
+};
+
+static void scanInk(Layer &l) {
+  l.top = H; l.bot = -1;
+  for (int r = 0; r < l.rows; r++) {
+    const uint8_t *row = l.mask + r * (W / 8);
+    for (int b = 0; b < W / 8; b++) if (row[b]) {
+      const int y = r + l.y0;
+      if (y < l.top) l.top = y;
+      if (y > l.bot) l.bot = y;
+      break;
+    }
+  }
+}
+static void dropLayer(Layer &l, uint8_t *&buf) {
+  free(buf); buf = nullptr;
+  l.mask = nullptr; l.rows = 0; l.on = false; l.top = H; l.bot = -1;
+}
+
+// Yazı/tarih boyutu: 0 modern (Font 2/4), 1 retro (piksel Font 1 büyütülmüş)
+static void pickFont(uint8_t style, uint8_t size, int &font, int &mul, int &h) {
+  size = constrain(size, 1, 4) - 1;
+  if (style == 1) {
+    static const uint8_t M[4] = {2, 3, 4, 6};
+    font = 1; mul = M[size]; h = 8 * mul;
+  } else {
+    static const uint8_t F[4] = {2, 4, 2, 4}, M[4] = {1, 1, 2, 2}, HH[4] = {16, 26, 32, 52};
+    font = F[size]; mul = M[size]; h = HH[size];
+  }
+}
+
+// Tek satırlık yazıyı (cx,cy merkezli) katmana çizer; çok genişse küçültür
+static void buildLine(Layer &l, uint8_t *&buf, const String &s, int cx, int cy, uint8_t style, uint8_t size) {
+  int font, mul, fh;
+  for (;;) {
+    pickFont(style, size, font, mul, fh);
+    tft.setTextSize(mul);
+    const int tw = tft.textWidth(s, font);
+    tft.setTextSize(1);
+    if (tw <= W - 4 || size <= 1) break;
+    size--;
+  }
+  const int rows = fh + 4;
+  if (!buf || l.rows != rows) {
+    free(buf);
+    buf = (uint8_t *)malloc(rows * (W / 8));
+    if (!buf) { dropLayer(l, buf); return; }
+  }
+  l.mask = buf; l.rows = rows;
+  memset(buf, 0, rows * (W / 8));
+  l.y0 = constrain(cy - rows / 2, 0, H - rows);
+  MaskSprite spr;
+  spr.attach(buf, W, rows);
+  spr.setTextSize(mul);
+  spr.setTextDatum(MC_DATUM);
+  spr.drawString(s, cx, cy - l.y0, font);
+  spr.detach();
+  l.on = true;
+  scanInk(l);
 }
 
 void buildText() {
   const String &t = gTextOverride.length() ? gTextOverride : cfg.text;
-  const size_t TM = TEXT_ROWS * W / 8;
-  gTextOn = t.length() > 0;
-  gTextY = cfg.textPos ? H - TEXT_ROWS - 4 : 4;
-  if (!gTextOn) { free(gTextMask); gTextMask = nullptr; return; }
-  if (!gTextMask) gTextMask = (uint8_t *)malloc(TM);
-  if (!gTextMask) { gTextOn = false; return; }
-  memset(gTextMask, 0, TM);
-  TFT_eSprite spr(&tft);
-  spr.setColorDepth(1);
-  if (!spr.createSprite(W, TEXT_ROWS)) { gTextOn = false; return; }
-  spr.fillSprite(0);
-  spr.setTextColor(1);
-  spr.setTextDatum(MC_DATUM);
-  const int font = spr.textWidth(t, 4) <= 232 ? 4 : 2;
-  spr.drawString(t, W / 2, TEXT_ROWS / 2, font);
-  memcpy(gTextMask, spr.getPointer(), TM);
-  spr.deleteSprite();
+  if (!t.length()) { dropLayer(L[LY_TEXT], gTextMask); return; }
+  buildLine(L[LY_TEXT], gTextMask, t, cfg.textX, cfg.textY, cfg.textFont, cfg.textSize);
+}
+
+static const char *DAY_TR[7] = {"Paz", "Pzt", "Sal", "Car", "Per", "Cum", "Cmt"};
+static const char *DAY_FULL[7] = {"Pazar", "Pazartesi", "Sali", "Carsamba", "Persembe", "Cuma", "Cumartesi"};
+static const char *MON_TR[12] = {"Ocak", "Subat", "Mart", "Nisan", "Mayis", "Haziran", "Temmuz", "Agustos", "Eylul", "Ekim", "Kasim", "Aralik"};
+
+static String makeDate(bool valid, const struct tm *t) {
+  if (!valid) return String(DEVICE_NAME);
+  char b[32];
+  const char *d = DAY_TR[t->tm_wday % 7];
+  switch (cfg.dateFmt) {
+    case 1: snprintf(b, sizeof(b), "%02d.%02d.%04d", t->tm_mday, t->tm_mon + 1, t->tm_year + 1900); break;
+    case 2: snprintf(b, sizeof(b), "%s %02d.%02d", d, t->tm_mday, t->tm_mon + 1); break;
+    case 3: snprintf(b, sizeof(b), "%d %s", t->tm_mday, MON_TR[t->tm_mon % 12]); break;
+    case 4: snprintf(b, sizeof(b), "%s", DAY_FULL[t->tm_wday % 7]); break;
+    default: snprintf(b, sizeof(b), "%s %02d.%02d.%04d", d, t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
+  }
+  return String(b);
+}
+
+// Tarih katmanı; metin değiştiyse true döner
+bool buildDate(bool valid, const struct tm *t) {
+  Layer &l = L[LY_DATE];
+  const String s = cfg.dateOn ? makeDate(valid, t) : String("");
+  if (s == gDateStr && (l.on || !s.length())) return false;
+  gDateStr = s;
+  if (!s.length()) { dropLayer(l, gDateMask); return true; }
+  buildLine(l, gDateMask, s, cfg.dateX, cfg.dateY, cfg.dateFont, cfg.dateSize);
+  return true;
 }
 
 // --- yazı biçimleri (glyph) ---
@@ -464,6 +606,7 @@ static const uint8_t LED_FONT[11][7] = {
   {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C},
   {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}};
 int SEG_W = 46, SEG_H = 96, SEG_T = 11, LED_P = 9;
+int SEG_CW = 16, SEG_SQ = 10, SEG_G = 6, LED_G = 7;   // iki nokta genişliği/karesi, boşluklar
 int gClassicFont = 8;
 
 static void fillQuad(TFT_eSprite &s, int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3) {
@@ -511,7 +654,7 @@ static void drawSegDigit(TFT_eSprite &s, uint8_t bits, int ox, int oy) {
 
 static int glyphW(TFT_eSprite &s, uint8_t st, char c) {
   switch (st) {
-    case ST_SEGMENT: return c == ':' ? 16 : SEG_W;
+    case ST_SEGMENT: return c == ':' ? SEG_CW : SEG_W;
     case ST_LED: return c == ':' ? LED_P : 5 * LED_P;
     default: { char b[2] = {c, 0}; return s.textWidth(b, gClassicFont); }
   }
@@ -525,8 +668,8 @@ static int glyphH(TFT_eSprite &s, uint8_t st) {
 }
 static int glyphGap(uint8_t st) {
   switch (st) {
-    case ST_SEGMENT: return 6;
-    case ST_LED: return 7;
+    case ST_SEGMENT: return SEG_G;
+    case ST_LED: return LED_G;
     default: return gClassicFont == 8 ? -6 : 0;
   }
 }
@@ -534,7 +677,7 @@ static void drawGlyph(TFT_eSprite &s, uint8_t st, char c, int x, int y) {
   switch (st) {
     case ST_SEGMENT:
       if (c == ':') {
-        const int sq = 10;
+        const int sq = SEG_SQ;
         for (int k = 0; k < 2; k++) {
           const int cy = y + (k == 0 ? SEG_H * 3 / 10 : SEG_H * 7 / 10);
           const int sx = (SEG_H / 2 - (cy - y)) * 0.14f;
@@ -565,7 +708,7 @@ static void drawRow(TFT_eSprite &s, uint8_t st, const char *cur, const char *pre
   int wds[8], total = 0;
   for (int i = 0; i < n; i++) { wds[i] = glyphW(s, st, cur[i]); total += wds[i]; }
   total += gap * (n - 1);
-  int x = (W - total) / 2 + gPosX;
+  int x = gCX - total / 2;
   const int sy = top - MASK_Y0;
   for (int i = 0; i < n; i++) {
     const char c = cur[i];
@@ -584,103 +727,93 @@ static void drawRow(TFT_eSprite &s, uint8_t st, const char *cur, const char *pre
   }
 }
 
-static const char *DAY_TR[7] = {"Paz", "Pzt", "Sal", "Car", "Per", "Cum", "Cmt"};
-
 static void drawAnalog(TFT_eSprite &s, bool valid, const struct tm *t) {
-  const float cx = 120 + gPosX, cy = 108 + (MASK_Y0 - 40) - MASK_Y0, R = 64;
+  const float k = min(cfg.clockSize, (uint8_t)120) / 100.0f;   // 160 satırlık maskeye sığsın
+  const float cx = gCX, cy = gCY - MASK_Y0, R = 64 * k;
   for (int r = 0; r < 3; r++) s.drawCircle(cx, cy, R + r, 1);
   for (int i = 0; i < 60; i++) {
     const float a = i * 6 * DEG_TO_RAD, sa = sinf(a), ca = -cosf(a);
     if (i % 5 == 0) {
-      const float r0 = (i % 15 == 0) ? R - 15 : R - 10;
-      thickLine(s, cx + sa * r0, cy + ca * r0, cx + sa * (R - 4), cy + ca * (R - 4), i % 15 == 0 ? 5 : 3);
+      const float r0 = (i % 15 == 0) ? R - 15 * k : R - 10 * k;
+      thickLine(s, cx + sa * r0, cy + ca * r0, cx + sa * (R - 4 * k), cy + ca * (R - 4 * k), max(2.0f, (i % 15 == 0 ? 5 : 3) * k));
     } else {
-      s.fillCircle(cx + sa * (R - 5), cy + ca * (R - 5), 0, 1);
+      s.fillCircle(cx + sa * (R - 5 * k), cy + ca * (R - 5 * k), 0, 1);
     }
   }
   if (valid) {
     const float sec = t->tm_sec, mn = t->tm_min + (cfg.seconds ? sec / 60.0f : 0), hr = (t->tm_hour % 12) + mn / 60.0f;
     const float ah = hr * 30 * DEG_TO_RAD, am = mn * 6 * DEG_TO_RAD;
-    thickLine(s, cx - sinf(ah) * 8, cy + cosf(ah) * 8, cx + sinf(ah) * 36, cy - cosf(ah) * 36, 7);
-    thickLine(s, cx - sinf(am) * 10, cy + cosf(am) * 10, cx + sinf(am) * 54, cy - cosf(am) * 54, 5);
+    thickLine(s, cx - sinf(ah) * 8 * k, cy + cosf(ah) * 8 * k, cx + sinf(ah) * 36 * k, cy - cosf(ah) * 36 * k, max(3.0f, 7 * k));
+    thickLine(s, cx - sinf(am) * 10 * k, cy + cosf(am) * 10 * k, cx + sinf(am) * 54 * k, cy - cosf(am) * 54 * k, max(2.0f, 5 * k));
     if (cfg.seconds) {
       const float as = sec * 6 * DEG_TO_RAD;
-      thickLine(s, cx - sinf(as) * 14, cy + cosf(as) * 14, cx + sinf(as) * 58, cy - cosf(as) * 58, 2);
+      thickLine(s, cx - sinf(as) * 14 * k, cy + cosf(as) * 14 * k, cx + sinf(as) * 58 * k, cy - cosf(as) * 58 * k, max(1.5f, 2 * k));
     }
   }
-  s.fillCircle(cx, cy, 5, 1);
+  s.fillCircle(cx, cy, max(2.0f, 5 * k), 1);
+}
+
+// Klasik stil: hedef yüksekliğe ve genişliğe sığan en büyük fontu seç
+static void chooseClassic(TFT_eSprite &s, const char *str, float targetH) {
+  static const uint8_t F[4] = {8, 6, 4, 2};
+  const int n = strlen(str);
+  for (int i = 0; i < 4; i++) {
+    gClassicFont = F[i];
+    if (i < 3 && s.fontHeight(F[i]) > targetH * 1.08f) continue;
+    int total = 0;
+    for (int j = 0; j < n; j++) total += glyphW(s, ST_CLASSIC, str[j]);
+    total += glyphGap(ST_CLASSIC) * (n - 1);
+    if (total <= W - 4 || i == 3) return;
+  }
 }
 
 void buildMask(bool valid, const struct tm *t, float p) {
+  Layer &l = L[LY_CLOCK];
   const int pad = 6;
-  const int oldY0 = gMaskY0, oldY1 = gMaskY1;
+  const int oldY0 = l.top, oldY1 = l.bot;
   memset(gMask, 0, sizeof(gMask));
-  gMaskY0 = H; gMaskY1 = -1; gDateY = H;
-  MASK_Y0 = constrain(40 + cfg.posY, 0, H - MASK_ROWS);
-  gPosX = cfg.posX;
-  const int yo = MASK_Y0 - 40;                    // dikey kayma
+  gCX = W / 2 + cfg.posX;
+  gCY = CLOCK_CY + cfg.posY;
+  MASK_Y0 = constrain(gCY - MASK_ROWS / 2, 0, H - MASK_ROWS);
+  l.mask = gMask; l.rows = MASK_ROWS; l.y0 = MASK_Y0;
+  l.on = cfg.showClock;
+  l.top = H; l.bot = -1;
+  const float k = cfg.clockSize / 100.0f;
   const bool longStr = strlen(gCurHM) > 5;        // saniyeli
-  if (longStr) { SEG_W = 29; SEG_H = 62; SEG_T = 8; LED_P = 6; }
-  else { SEG_W = 46; SEG_H = 96; SEG_T = 11; LED_P = 9; }
+  const float b = longStr ? 0.65f : 1.0f;
+  SEG_W = max(8, (int)lroundf((longStr ? 29 : 46) * k));
+  SEG_H = max(16, (int)lroundf((longStr ? 62 : 96) * k));
+  SEG_T = max(3, (int)lroundf((longStr ? 8 : 11) * k));
+  LED_P = max(3, (int)lroundf((longStr ? 6 : 9) * k));
+  SEG_CW = max(5, (int)lroundf(16 * b * k));
+  SEG_SQ = max(3, (int)lroundf(10 * b * k));
+  SEG_G = max(2, (int)lroundf(6 * k));
+  LED_G = max(2, (int)lroundf(7 * k));
 
   if (cfg.showClock) {
-    TFT_eSprite spr(&tft);
-    spr.setColorDepth(1);
-    if (spr.createSprite(W, MASK_ROWS)) {
-      spr.fillSprite(0);
-      spr.setTextColor(1);
-      const uint8_t st = cfg.clockStyle;
-      const bool colonOn = !(cfg.blink && valid && (t->tm_sec & 1));
-      char ds[24];
-      if (valid) snprintf(ds, sizeof(ds), "%s %02d.%02d.%04d", DAY_TR[t->tm_wday % 7], t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
-      else strcpy(ds, DEVICE_NAME);
-
-      int dateTop = -1, dateFont = 4;
-      if (st == ST_ANALOG) {
-        drawAnalog(spr, valid, t);
-        if (valid) snprintf(ds, sizeof(ds), "%s %02d.%02d", DAY_TR[t->tm_wday % 7], t->tm_mday, t->tm_mon + 1);
-        dateTop = 180 + yo; dateFont = 2;
-      } else if (st == ST_STACKED) {
-        gClassicFont = 8;
-        char a[3] = {gCurHM[0], gCurHM[1], 0}, b[3] = {gCurHM[3], gCurHM[4], 0};
-        char pa[3] = {gPrevHM[0], gPrevHM[1], 0}, pb[3] = {gPrevHM[3], gPrevHM[4], 0};
-        drawRow(spr, ST_CLASSIC, a, pa, p, 46 + yo, true);
-        drawRow(spr, ST_CLASSIC, b, pb, p, 46 + 78 + yo, true);
-      } else {
-        if (st == ST_CLASSIC) {   // çok genişse 7-segment fonta düş
-          gClassicFont = 8;
-          int total = 0; const int n = strlen(gCurHM);
-          for (int i = 0; i < n; i++) total += glyphW(spr, st, gCurHM[i]);
-          total += glyphGap(st) * (n - 1);
-          if (total > 236) gClassicFont = 7;
-          if (longStr) gClassicFont = 7;
-        }
-        const int gh = glyphH(spr, st);
-        const int top = 96 + yo - gh / 2;
-        drawRow(spr, st, gCurHM, gPrevHM, p, top, colonOn);
-        dateTop = top + gh + (st == ST_LED ? 16 : 12);
-      }
-      if (dateTop > 0) {
-        spr.setTextDatum(TC_DATUM);
-        spr.drawString(ds, W / 2 + gPosX, dateTop - MASK_Y0, dateFont);
-        gDateY = dateTop - 2;
-      }
-
-      memcpy(gMask, spr.getPointer(), sizeof(gMask));   // aynı düzen: satır satır, MSB solda
-      spr.deleteSprite();
-      for (int sy = 0; sy < MASK_ROWS; sy++) {
-        const uint8_t *row = gMask + sy * (W / 8);
-        for (int b = 0; b < W / 8; b++) if (row[b]) {
-          const int y = sy + MASK_Y0;
-          if (y < gMaskY0) gMaskY0 = y;
-          if (y > gMaskY1) gMaskY1 = y;
-          break;
-        }
-      }
+    MaskSprite spr;
+    spr.attach(gMask, W, MASK_ROWS);
+    const uint8_t st = cfg.clockStyle;
+    const bool colonOn = !(cfg.blink && valid && (t->tm_sec & 1));
+    if (st == ST_ANALOG) {
+      drawAnalog(spr, valid, t);
+    } else if (st == ST_STACKED) {
+      char a[3] = {gCurHM[0], gCurHM[1], 0}, bb[3] = {gCurHM[3], gCurHM[4], 0};
+      char pa[3] = {gPrevHM[0], gPrevHM[1], 0}, pb[3] = {gPrevHM[3], gPrevHM[4], 0};
+      chooseClassic(spr, "00", 75 * k);
+      const int gh = glyphH(spr, ST_CLASSIC);
+      drawRow(spr, ST_CLASSIC, a, pa, p, gCY - gh - 1, true);
+      drawRow(spr, ST_CLASSIC, bb, pb, p, gCY + 2, true);
+    } else {
+      if (st == ST_CLASSIC) chooseClassic(spr, gCurHM, (longStr ? 48 : 75) * k);
+      const int gh = glyphH(spr, st);
+      drawRow(spr, st, gCurHM, gPrevHM, p, gCY - gh / 2, colonOn);
     }
+    spr.detach();
+    scanInk(l);
   }
 
-  int a0 = min(oldY0, gMaskY0) - pad, a1 = max(oldY1, gMaskY1) + pad;
+  int a0 = min(oldY0, l.top) - pad, a1 = max(oldY1, l.bot) + pad;
   dirtyY0 = max(0, a0); dirtyY1 = min(H - 1, a1);
 }
 
@@ -829,7 +962,9 @@ void redrawDirty() { redrawRows(dirtyY0, dirtyY1); }
 // Ekranı baştan kur (arka plan + saat)
 void refreshScreen() {
   buildText();
-  lastKey = -99; lastSec = -1; gMaskY0 = H; gMaskY1 = -1;
+  gDateStr = "\x01";
+  { time_t now = time(nullptr); struct tm tmv; localtime_r(&now, &tmv); buildDate(now > 1700000000, &tmv); }
+  lastKey = -99; lastSec = -1; L[LY_CLOCK].top = H; L[LY_CLOCK].bot = -1;
   showBackground(bgName.length() ? bgName : (cfg.current.length() ? cfg.current : (files.empty() ? String("") : files[0].name)));
 }
 
@@ -841,7 +976,7 @@ void drawCenterText(const char *s, int y, int font, uint16_t color) {
 }
 
 void drawInfoScreen(const char *title, const char *l1, const char *l2, const char *l3) {
-  gMaskY0 = H; gMaskY1 = -1;  // bilgi ekranında saat yok
+  for (auto &l : L) l.on = false;   // bilgi ekranında saat/tarih/yazı yok
   drawGradientRows(0, H - 1);
   drawCenterText(title, 50, 4, TFT_WHITE);
   if (l1) drawCenterText(l1, 105, 4, TFT_CYAN);
@@ -1606,9 +1741,16 @@ void startServices() {
 }
 
 // ---------------------------------------------------------------- döngü işleri
+static bool anyRainbow() {
+  return (cfg.showClock && cfg.colorMode == CM_RAINBOW) || (L[LY_DATE].on && cfg.dateMode == CM_RAINBOW) ||
+         (L[LY_TEXT].on && cfg.textMode == CM_RAINBOW);
+}
+static void redrawLayer(const Layer &l) {
+  if (l.bot >= l.top) redrawRows(max(0, l.top - 5), min(H - 1, l.bot + 5));
+}
 static bool needsSecondTick() {
+  if (anyRainbow()) return true;
   if (!cfg.showClock) return false;
-  if (cfg.colorMode == CM_RAINBOW) return true;
   if (cfg.showSec && cfg.clockStyle != ST_ANALOG && cfg.clockStyle != ST_STACKED) return true;
   if (cfg.clockStyle == ST_ANALOG) return cfg.seconds;
   if (cfg.clockStyle == ST_STACKED) return false;
@@ -1645,12 +1787,12 @@ void runTransition(bool valid, const struct tm *t) {
         const int8_t off = random(4) == 0 ? 0 : random(-12, 13);
         for (int i = 0; i < band && y < MASK_ROWS; i++) gOffX[y++] = off;
       }
-      dirtyY0 = max(0, gMaskY0 - 6); dirtyY1 = min(H - 1, gMaskY1 + 6);
+      dirtyY0 = max(0, L[LY_CLOCK].top - 6); dirtyY1 = min(H - 1, L[LY_CLOCK].bot + 6);
       redrawDirty();
       delay(30);
     }
     gGlitch = false;
-    dirtyY0 = max(0, gMaskY0 - 6); dirtyY1 = min(H - 1, gMaskY1 + 6);
+    dirtyY0 = max(0, L[LY_CLOCK].top - 6); dirtyY1 = min(H - 1, L[LY_CLOCK].bot + 6);
   }
 }
 
@@ -1666,7 +1808,10 @@ void clockTick() {
   if (!minuteChanged && !secTick) return;
   lastSec = now;
 
-  if (cfg.colorMode == CM_RAINBOW) { gHue = fmodf(gHue + 6, 360); updateRainbow(); }
+  const bool rb = anyRainbow();
+  if (rb) { gHue = fmodf(gHue + 6, 360); updateRainbow(); }
+  const int d0 = L[LY_DATE].top, d1 = L[LY_DATE].bot;
+  const bool dateChanged = buildDate(valid, &tmv);
 
   if (minuteChanged) {
     lastKey = key;
@@ -1679,6 +1824,13 @@ void clockTick() {
   buildMask(valid, &tmv, 1.0f);
   if (first) { dirtyY0 = 0; dirtyY1 = H - 1; }
   redrawDirty();
+  if (first) return;
+  const Layer &dl = L[LY_DATE];
+  if (dateChanged) {
+    const int y0 = min(d0, dl.top), y1 = max(d1, dl.bot);
+    if (y1 >= y0) redrawRows(max(0, y0 - 5), min(H - 1, y1 + 5));
+  } else if (rb && cfg.dateMode == CM_RAINBOW) redrawLayer(dl);
+  if (rb && cfg.textMode == CM_RAINBOW) redrawLayer(L[LY_TEXT]);
 }
 
 void playTick() {

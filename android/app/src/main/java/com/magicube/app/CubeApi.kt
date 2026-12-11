@@ -55,9 +55,23 @@ data class CubeSettings(
     val showSec: Boolean = false,
     val posX: Int = 0,
     val posY: Int = 0,
+    val clockSize: Int = 100,
+    val dateOn: Boolean = true,
+    val dateX: Int = 120,
+    val dateY: Int = 172,
+    val dateSize: Int = 2,
+    val dateFont: Int = 0,
+    val dateFmt: Int = 0,
+    val dateMode: Int = 0,
+    val dateAlpha: Int = 100,
     val text: String = "",
-    val textPos: Int = 0,
+    val textX: Int = 120,
+    val textY: Int = 18,
+    val textSize: Int = 2,
+    val textFont: Int = 0,
     val textColor: String = "#FFFFFF",
+    val textMode: Int = 0,
+    val textAlpha: Int = 100,
     val alarmFlashMs: Int = 250,
     val alarmDur: Int = 60,
     val alarms: List<Alarm> = emptyList(),
@@ -71,7 +85,10 @@ data class CubeSettings(
         put("blink", blink); put("seconds", seconds)
         put("nightOn", nightOn); put("nightFrom", nightFrom); put("nightTo", nightTo); put("nightBri", nightBri)
         put("clockAlpha", clockAlpha); put("showSec", showSec); put("posX", posX); put("posY", posY)
-        put("text", text); put("textPos", textPos); put("textColor", textColor)
+        put("clockSize", clockSize); put("dateOn", dateOn); put("dateX", dateX); put("dateY", dateY)
+        put("dateSize", dateSize); put("dateFont", dateFont); put("dateFmt", dateFmt); put("dateMode", dateMode); put("dateAlpha", dateAlpha)
+        put("text", text); put("textX", textX); put("textY", textY); put("textSize", textSize); put("textFont", textFont)
+        put("textColor", textColor); put("textMode", textMode); put("textAlpha", textAlpha)
         put("alarmFlashMs", alarmFlashMs); put("alarmDur", alarmDur)
         put("alarms", JSONArray().apply { alarms.forEach { put(it.toJson()) } })
     }
@@ -107,9 +124,23 @@ data class CubeSettings(
                 showSec = o.optBoolean("showSec", d.showSec),
                 posX = o.optInt("posX", d.posX),
                 posY = o.optInt("posY", d.posY),
+                clockSize = o.optInt("clockSize", d.clockSize),
+                dateOn = o.optBoolean("dateOn", d.dateOn),
+                dateX = o.optInt("dateX", d.dateX),
+                dateY = o.optInt("dateY", d.dateY),
+                dateSize = o.optInt("dateSize", d.dateSize),
+                dateFont = o.optInt("dateFont", d.dateFont),
+                dateFmt = o.optInt("dateFmt", d.dateFmt),
+                dateMode = o.optInt("dateMode", d.dateMode),
+                dateAlpha = o.optInt("dateAlpha", d.dateAlpha),
                 text = o.optString("text", d.text),
-                textPos = o.optInt("textPos", d.textPos),
+                textX = o.optInt("textX", d.textX),
+                textY = o.optInt("textY", d.textY),
+                textSize = o.optInt("textSize", d.textSize),
+                textFont = o.optInt("textFont", d.textFont),
                 textColor = o.optString("textColor", d.textColor),
+                textMode = o.optInt("textMode", d.textMode),
+                textAlpha = o.optInt("textAlpha", d.textAlpha),
                 alarmFlashMs = o.optInt("alarmFlashMs", d.alarmFlashMs),
                 alarmDur = o.optInt("alarmDur", d.alarmDur),
                 alarms = buildList { if (arr != null) for (i in 0 until arr.length()) add(Alarm.from(arr.getJSONObject(i))) },
