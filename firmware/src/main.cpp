@@ -25,7 +25,7 @@
 #include <algorithm>
 #include <new>
 
-static const char *FW_VERSION = "1.4.1";
+static const char *FW_VERSION = "1.5.0";
 static const char *DEVICE_NAME = "magicube";
 
 #define W 240
@@ -1651,24 +1651,18 @@ void animStep() {
 #define TS_H 20
 #define TX 60
 #define PN 40
-#define MK_N 110
-enum { TR_OFF, TR_CAR, TR_BURN, TR_MIX };
+enum { TR_OFF, TR_TV, TR_BURN, TR_MIX };
 struct TPart { float x, y, vx, vy, life, max, r; uint8_t k; };
 struct TState {
   TPart p[PN];
-  int16_t mk[MK_N][4];
-  bool brk[MK_N];
-  int mkN;
-  // küp
-  bool cubeOn; float cubeX, cubeY, cubeHalf, yaw, pitch, roll;
-  // araba
-  bool carOn, brake; float cx, cy, h, vx, vy, ch, sh; int side, side2; float skidK; bool wasSkid;
   // tablo / adam
   bool picOn, burnOn; float picX, picY, picSz, border; int picK;
   float ix, iy, burnR, fireI;
   bool manOn, walking; float manX, manPhase, armA; int manDir;
   uint8_t cig;   // 0 elde, 1 havada, 2 yok
   float cigX, cigY, cigA;
+  // televizyon
+  float tvK, shake, glitch;
   uint32_t frame;
 };
 TFT_eSprite *tsp = nullptr;
@@ -1682,9 +1676,8 @@ static float easeInOutCubic(float x) { x = clamp01(x); return x < 0.5f ? 4 * x *
 static inline uint16_t shadeBE(uint16_t be, int k) {
   if (k >= 256) return be;
   if (k <= 0) return 0;
-  const uint16_t c = be16(be);
-  const uint16_t r = ((c >> 11) * k) >> 8, g = (((c >> 5) & 63) * k) >> 8, b = ((c & 31) * k) >> 8;
-  return be16((r << 11) | (g << 5) | b);
+  const uint32_t c = be16(be);
+  return be16((((c & 0xF81F) * k >> 8) & 0xF81F) | (((c & 0x07E0) * k >> 8) & 0x07E0));
 }
 static inline uint8_t hsh(int x, int y, uint32_t f) {
   uint32_t h = x * 374761393u + y * 668265263u + f * 2246822519u;
@@ -1806,84 +1799,6 @@ static void loadTex(const String &name) {
   dimLine(gTex, TX * TX);
 }
 
-// --- dokulu üçgen (afin eşleme) ---
-struct V2 { float x, y, u, v; };
-static void texTri(const V2 &a, const V2 &b, const V2 &c, int shade) {
-  const float minY = min(a.y, min(b.y, c.y)), maxY = max(a.y, max(b.y, c.y));
-  int y0 = max<int>(SY0, (int)ceilf(minY - 0.5f)), y1 = min<int>(SY0 + TS_H - 1, (int)floorf(maxY - 0.5f));
-  if (y0 > y1) return;
-  const float d = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
-  if (fabsf(d) < 0.5f) return;
-  const float Au = ((b.u - a.u) * (c.y - a.y) - (c.u - a.u) * (b.y - a.y)) / d;
-  const float Bu = ((c.u - a.u) * (b.x - a.x) - (b.u - a.u) * (c.x - a.x)) / d;
-  const float Av = ((b.v - a.v) * (c.y - a.y) - (c.v - a.v) * (b.y - a.y)) / d;
-  const float Bv = ((c.v - a.v) * (b.x - a.x) - (b.v - a.v) * (c.x - a.x)) / d;
-  const V2 *P[3] = {&a, &b, &c};
-  for (int y = y0; y <= y1; y++) {
-    const float yc = y + 0.5f;
-    float xl = 1e9f, xr = -1e9f;
-    for (int e = 0; e < 3; e++) {
-      const V2 &p = *P[e], &q = *P[(e + 1) % 3];
-      if ((p.y <= yc && q.y > yc) || (q.y <= yc && p.y > yc)) {
-        const float x = p.x + (yc - p.y) * (q.x - p.x) / (q.y - p.y);
-        if (x < xl) xl = x;
-        if (x > xr) xr = x;
-      }
-    }
-    const int xs = max(0, (int)ceilf(xl - 0.5f)), xe = min(W - 1, (int)floorf(xr - 0.5f));
-    if (xs > xe) continue;
-    float u = a.u + Au * (xs + 0.5f - a.x) + Bu * (yc - a.y);
-    float v = a.v + Av * (xs + 0.5f - a.x) + Bv * (yc - a.y);
-    uint16_t *row = SB + (y - SY0) * W;
-    for (int x = xs; x <= xe; x++) {
-      int iu = (int)u, iv = (int)v;
-      iu = iu < 0 ? 0 : (iu >= TX ? TX - 1 : iu);
-      iv = iv < 0 ? 0 : (iv >= TX ? TX - 1 : iv);
-      row[x] = shadeBE(gTex[iv * TX + iu], shade);
-      u += Au; v += Av;
-    }
-  }
-}
-
-// --- dönen küp (her yüzünde resim) ---
-static void drawCube() {
-  const float D = 5.0f, S = ts->cubeHalf * (D - 1) / D;
-  const float cy_ = cosf(ts->yaw), sy_ = sinf(ts->yaw), cp = cosf(ts->pitch), sp = sinf(ts->pitch), cr = cosf(ts->roll), sr = sinf(ts->roll);
-  if (!rowsHit(ts->cubeY - ts->cubeHalf * 2, ts->cubeY + ts->cubeHalf * 2)) return;
-  float px[8], py[8];
-  auto rot = [&](float x, float y, float z, float &ox, float &oy, float &oz) {
-    const float x1 = x * cy_ + z * sy_, z1 = -x * sy_ + z * cy_;
-    const float y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
-    ox = x1 * cr - y2 * sr; oy = x1 * sr + y2 * cr; oz = z2;
-  };
-  for (int i = 0; i < 8; i++) {
-    const float X = (i == 1 || i == 2 || i == 5 || i == 6) ? 1 : -1;
-    const float Y = (i == 2 || i == 3 || i == 6 || i == 7) ? 1 : -1;
-    const float Z = i < 4 ? -1 : 1;
-    float x, y, z;
-    rot(X, Y, Z, x, y, z);
-    const float k = S * D / (D + z);
-    px[i] = ts->cubeX + x * k; py[i] = ts->cubeY + y * k;
-  }
-  static const uint8_t F[6][4] = {{0, 1, 2, 3}, {5, 4, 7, 6}, {1, 5, 6, 2}, {4, 0, 3, 7}, {4, 5, 1, 0}, {3, 2, 6, 7}};
-  static const int8_t N[6][3] = {{0, 0, -1}, {0, 0, 1}, {1, 0, 0}, {-1, 0, 0}, {0, -1, 0}, {0, 1, 0}};
-  const uint16_t edge = tft.color565(0, 235, 255);
-  for (int f = 0; f < 6; f++) {
-    const uint8_t *q = F[f];
-    const float cross = (px[q[1]] - px[q[0]]) * (py[q[3]] - py[q[0]]) - (py[q[1]] - py[q[0]]) * (px[q[3]] - px[q[0]]);
-    if (cross <= 0) continue;
-    float nx, ny, nz;
-    rot(N[f][0], N[f][1], N[f][2], nx, ny, nz);
-    const float l = -0.3f * nx - 0.5f * ny - 0.81f * nz;
-    const int shade = 110 + (int)(146 * (l > 0 ? l : 0));
-    const V2 a = {px[q[0]], py[q[0]], 0, 0}, b = {px[q[1]], py[q[1]], TX, 0}, c = {px[q[2]], py[q[2]], TX, TX}, d = {px[q[3]], py[q[3]], 0, TX};
-    texTri(a, b, c, ts->cubeHalf >= 119 ? 256 : shade);
-    texTri(a, c, d, ts->cubeHalf >= 119 ? 256 : shade);
-    if (ts->cubeHalf < 110)
-      for (int e = 0; e < 4; e++) sLine(px[q[e]], py[q[e]], px[q[(e + 1) % 4]], py[q[(e + 1) % 4]], edge);
-  }
-}
-
 // --- parçacıklar: 0 lastik dumanı, 1 sigara dumanı, 2 alev/kıvılcım, 3 kara duman ---
 static void spawn(uint8_t k, float x, float y, float vx, float vy, float life, float r) {
   for (auto &p : ts->p)
@@ -1913,157 +1828,32 @@ static void drawParts() {
   }
 }
 
-// ================================================================ sahne 1: araba
-static uint16_t rdG, rdGl, rdA, rdE, rdD;
-static void roadRow(int y, uint16_t *row) {
-  const bool gl = (y % 30) == 0;
-  for (int x = 0; x < W; x++) row[x] = (gl || x % 30 == 0) ? rdGl : rdG;
-  for (int x = 64; x <= 176; x++) row[x] = rdA;
-  row[66] = row[67] = row[173] = row[174] = rdE;
-  if (((y + 6) % 40) < 22) for (int x = 118; x <= 121; x++) row[x] = rdD;
-}
-static void carPt(float f, float s, float &x, float &y) { x = ts->cx + f * ts->ch - s * ts->sh; y = ts->cy + f * ts->sh + s * ts->ch; }
-static void carQuad(float f0, float s0, float f1, float s1, float f2, float s2, float f3, float s3, uint16_t c) {
-  float x0, y0, x1, y1, x2, y2, x3, y3;
-  carPt(f0, s0, x0, y0); carPt(f1, s1, x1, y1); carPt(f2, s2, x2, y2); carPt(f3, s3, x3, y3);
-  sTri(x0, y0, x1, y1, x2, y2, c);
-  sTri(x0, y0, x2, y2, x3, y3, c);
-}
-static void carRect(float f0, float f1, float s0, float s1, uint16_t c) { carQuad(f0, s0, f1, s0, f1, s1, f0, s1, c); }
-static void drawCar() {
-  if (!ts->carOn || !rowsHit(ts->cy - 90, ts->cy + 90)) return;
-  // farlar
-  const uint16_t beam = tft.color565(70, 64, 26);
-  for (int sg = -1; sg <= 1; sg += 2) carQuad(20, sg * 6, 20, sg * 8, 88, sg * 8 + 24, 88, sg * 6 - 18, beam);
-  // gölge
-  const float ox = ts->cx, oy = ts->cy;
-  ts->cx += 3; ts->cy += 4;
-  carRect(-21, 22, -12, 12, tft.color565(6, 4, 10));
-  ts->cx = ox; ts->cy = oy;
-  // tekerler
-  const uint16_t tire = tft.color565(14, 14, 18);
-  carRect(8, 15, -13.5f, -9, tire); carRect(8, 15, 9, 13.5f, tire);
-  carRect(-15, -8, -13.5f, -9, tire); carRect(-15, -8, 9, 13.5f, tire);
-  // gövde
-  const uint16_t body = tft.color565(255, 40, 95), roof = tft.color565(190, 25, 70), glass = tft.color565(40, 62, 115), white = TFT_WHITE;
-  carRect(-20, 20, -11, 11, body);
-  carQuad(20, -9, 23, -6, 23, 6, 20, 9, body);
-  carQuad(9, -8.5f, 9, 8.5f, 3, 9, 3, -9, glass);
-  carRect(-9, 3, -8.5f, 8.5f, roof);
-  carRect(-14, -9, -8, 8, glass);
-  for (int sg = -1; sg <= 1; sg += 2) {
-    carRect(9, 23, sg * 1.5f, sg * 3.2f, white);
-    carRect(-9, 3, sg * 1.5f, sg * 3.2f, white);
-    carRect(-20, -14, sg * 1.5f, sg * 3.2f, white);
-    carRect(18, 20.5f, sg * 5, sg * 9, tft.color565(255, 250, 200));
-    carRect(-20.8f, -18.5f, sg * 5, sg * 9, ts->brake ? tft.color565(255, 30, 30) : tft.color565(150, 20, 30));
+// --- kare çizimi: yalnızca değişen satır aralığındaki şeritler yeniden çizilir ---
+struct DR { int a = 10000, b = -10000; void add(float y0, float y1) { a = min(a, (int)y0 - 2); b = max(b, (int)y1 + 2); } void all() { a = 0; b = H - 1; } };
+int gPrevY0 = 0, gPrevY1 = H - 1;
+static void partsRange(DR &d) { for (auto &p : ts->p) if (p.life > 0) d.add(p.y - p.r - 2, p.y + p.r + 2); }
+uint32_t gTrFrames = 0, gTrMs = 0, gTrMax = 0, gTrDraw = 0, gTrPush = 0, gTrLast = 0;
+static void renderFrame(void (*fn)(), int y0 = 0, int y1 = H - 1) {
+  const int a = min(y0, gPrevY0), b = max(y1, gPrevY1);   // bu kare + önceki kare (silinecek yerler)
+  gPrevY0 = y0; gPrevY1 = y1;
+  const uint32_t t = micros();
+  uint32_t dr = 0;
+  bool any = false;
+  for (SY0 = 0; SY0 < H; SY0 += TS_H) {
+    if (SY0 + TS_H - 1 < a || SY0 > b) continue;
+    any = true;
+    const uint32_t q = micros(); fn(); dr += micros() - q;
+    tsp->pushSprite(0, SY0);
   }
-}
-static void drawCarScene() {
-  for (int y = SY0; y < SY0 + TS_H; y++) roadRow(y, SB + (y - SY0) * W);
-  const uint16_t mark = tft.color565(12, 12, 16);
-  for (int i = 1; i < ts->mkN; i++) {
-    if (ts->brk[i]) continue;
-    const int16_t *a = ts->mk[i - 1], *b = ts->mk[i];
-    sThick(a[0], a[1], b[0], b[1], 3, mark);
-    sThick(a[2], a[3], b[2], b[3], 3, mark);
-  }
-  drawParts();
-  drawCar();
-  if (ts->cubeOn) drawCube();
-}
-static void carStep(float tc, float dt) {
-  const float sp = sqrtf(ts->vx * ts->vx + ts->vy * ts->vy);
-  float w, target, grip;
-  ts->brake = false;
-  if (tc < 1.0f) { w = 0; target = 250; grip = 20; }
-  else if (tc < 1.6f) { w = ts->side * ts->skidK; target = sp * 0.97f; grip = 1.5f; ts->brake = true; }
-  else if (tc < 2.4f) { w = -ts->side * 2.7f; target = 260; grip = 4; }
-  else { w = ts->side2 * 1.7f; target = 340; grip = 7; }
-  ts->h += w * dt;
-  const float hx = cosf(ts->h), hy = sinf(ts->h);
-  const float ns = sp + constrain(target - sp, -300 * dt, 300 * dt);
-  const float a = min(1.0f, grip * dt);
-  ts->vx += (hx * ns - ts->vx) * a;
-  ts->vy += (hy * ns - ts->vy) * a;
-  ts->cx += ts->vx * dt; ts->cy += ts->vy * dt;
-}
-
-static void renderFrame(void (*fn)()) {
-  for (SY0 = 0; SY0 < H; SY0 += TS_H) { fn(); tsp->pushSprite(0, SY0); }
+  const uint32_t all = micros() - t;
+  gTrDraw += dr / 1000; gTrPush += (all - dr) / 1000;
+  const uint32_t now = millis();
+  if (gTrLast && now - gTrLast > gTrMax) gTrMax = now - gTrLast;
+  gTrLast = now;
+  gTrFrames++;
   ts->frame++;
+  if (!any) delay(4);
   yield();
-}
-
-static void sceneCar(const String &next) {
-  rdG = be16(tft.color565(16, 8, 30)); rdGl = be16(tft.color565(48, 16, 76)); rdA = be16(tft.color565(34, 32, 44));
-  rdE = be16(tft.color565(0, 230, 255)); rdD = be16(tft.color565(255, 200, 0));
-  ts->cubeOn = true; ts->cubeX = 120; ts->cubeY = 120;
-  // 1) resim küçülüp küpe dönüşür, dönerek uçup gider
-  uint32_t t0 = millis(), e;
-  while ((e = millis() - t0) < 1100) {
-    ts->cubeHalf = 120 - 78 * easeInOutCubic(e / 450.0f);
-    const float s = clamp01((e - 300) / 800.0f);
-    ts->yaw = s * s * 7; ts->pitch = s * 0.8f; ts->roll = s * 0.3f;
-    const float f = clamp01((e - 650) / 450.0f);
-    ts->cubeY = 120 - 230 * f * f;
-    renderFrame(drawCarScene);
-  }
-  ts->cubeOn = false;
-  // 2) araba gelir, kayar, rastgele dönüp çıkar
-  ts->carOn = true; ts->cx = 120; ts->cy = 275; ts->h = -PI / 2; ts->vx = ts->vy = 0;
-  ts->side = random(2) ? 1 : -1; ts->side2 = random(2) ? 1 : -1; ts->skidK = frand(3.4f, 5.6f);
-  float simT = 0; int step = 0; uint32_t last = millis(), goneAt = 0;
-  t0 = millis();
-  while (true) {
-    const float real = (millis() - t0) / 1000.0f;
-    while (simT < real) {
-      carStep(simT, 0.01f);
-      simT += 0.01f;
-      step++;
-      const float sp = sqrtf(ts->vx * ts->vx + ts->vy * ts->vy);
-      const bool skid = sp > 40 && (ts->vx * cosf(ts->h) + ts->vy * sinf(ts->h)) / sp < 0.95f;
-      if (!skid) ts->wasSkid = false;
-      if (skid && (step % 3) == 0) {
-        ts->ch = cosf(ts->h); ts->sh = sinf(ts->h);
-        float x0, y0, x1, y1;
-        carPt(-12, -11, x0, y0); carPt(-12, 11, x1, y1);
-        if (ts->mkN < MK_N) {
-          int16_t *m = ts->mk[ts->mkN];
-          m[0] = x0; m[1] = y0; m[2] = x1; m[3] = y1;
-          ts->brk[ts->mkN] = !ts->wasSkid;
-          ts->mkN++;
-        }
-        ts->wasSkid = true;
-        if ((step % 6) == 0) spawn(0, random(2) ? x0 : x1, random(2) ? y0 : y1, frand(-20, 20), frand(-20, 20), frand(0.5f, 0.9f), 3);
-      }
-    }
-    const uint32_t now = millis();
-    partsStep((now - last) / 1000.0f);
-    last = now;
-    ts->ch = cosf(ts->h); ts->sh = sinf(ts->h);
-    const bool gone = simT > 1.0f && (ts->cx < -70 || ts->cx > 310 || ts->cy < -70 || ts->cy > 310);
-    if (gone && !goneAt) goneAt = now;
-    if ((goneAt && now - goneAt > 350) || simT > 5.0f) break;
-    renderFrame(drawCarScene);
-  }
-  ts->carOn = false;
-  // 3) yeni resimli küp düşer, döner, yerine oturur ve ekranı kaplar
-  loadTex(next);
-  ts->cubeOn = true; ts->cubeHalf = 42;
-  t0 = millis(); last = t0;
-  while ((e = millis() - t0) < 1550) {
-    const float p = easeOutCubic(clamp01(e / 1100.0f));
-    ts->yaw = 5 * PI * (1 - p); ts->pitch = 0.9f * (1 - p); ts->roll = 0.35f * (1 - p);
-    ts->cubeY = -80 + 200 * easeOutBack(clamp01(e / 700.0f));
-    ts->cubeHalf = 42 + 78 * easeInOutCubic((e - 1100) / 420.0f);
-    const uint32_t now = millis();
-    partsStep((now - last) / 1000.0f);
-    last = now;
-    renderFrame(drawCarScene);
-  }
-  ts->yaw = ts->pitch = ts->roll = 0; ts->cubeY = 120; ts->cubeHalf = 120;
-  renderFrame(drawCarScene);
 }
 
 // ================================================================ sahne 2: sigara
@@ -2074,7 +1864,8 @@ static void wallRow(int y, uint16_t *row) {
     const float f = y / (float)FLOOR_Y;
     const int r = 32 - 18 * f + 70 * ts->fireI, g = 24 - 14 * f + 28 * ts->fireI, b = 44 - 22 * f;
     c = be16(tft.color565(r, g, b)); s = be16(tft.color565(r + 7, g + 6, b + 9));
-    for (int x = 0; x < W; x++) row[x] = (x % 24) < 3 ? s : c;
+    for (int x = 0; x < W; x++) row[x] = c;
+    for (int x = 0; x < W; x += 24) row[x] = row[x + 1] = row[x + 2] = s;
     return;
   }
   if (y < FLOOR_Y) c = be16(tft.color565(70, 52, 46));
@@ -2186,6 +1977,7 @@ static void sceneBurn(const String &next) {
   uint32_t t0 = millis(), e, last = t0;
   float relX = 0, relY = 0;
   bool hit = false;
+  float lastFire = -1;
   while ((e = millis() - t0) < 6400) {
     const uint32_t now = millis();
     const float dt = (now - last) / 1000.0f;
@@ -2219,7 +2011,7 @@ static void sceneBurn(const String &next) {
       ts->burnOn = true;
       const float p = clamp01((e - 2850) / 2100.0f);
       ts->burnR = 275 * powf(p, 1.3f);
-      ts->fireI = sinf(PI * p) * frand(0.65f, 1.0f);
+      ts->fireI = floorf(sinf(PI * p) * 10) / 10.0f;   // kademeli: duvar her karede değil, ışık değişince çizilir
       for (int i = 0; i < 3; i++) {
         const float a = frand(0, 2 * PI), r = (ts->burnR - 20) / 2.4f;
         const float fx = ts->ix + cosf(a) * r * PS / TX, fy = ts->iy + sinf(a) * r * PS / TX;
@@ -2243,11 +2035,139 @@ static void sceneBurn(const String &next) {
       ts->border = 7 * (1 - g);
     }
     partsStep(dt);
-    renderFrame(drawBurnScene);
+    DR d;
+    if (e < 650 || e >= 5800 || ts->fireI != lastFire) d.all();
+    else {
+      if (ts->manOn) d.add(FLOOR_Y - 112, FLOOR_Y + 6);
+      if (ts->burnOn || e >= 5000) d.add(ts->picY - ts->border - 2, ts->picY + ts->picSz + ts->border + 9);
+      if (ts->cig == 1) d.add(ts->cigY - 8, ts->cigY + 8);
+      partsRange(d);
+    }
+    lastFire = ts->fireI;
+    renderFrame(drawBurnScene, d.a, d.b);
   }
   ts->picX = ts->picY = 0; ts->picSz = 240; ts->border = 0; ts->picK = 256; ts->burnOn = false;
   for (auto &p : ts->p) p.life = 0;
   renderFrame(drawBurnScene);
+}
+
+// ================================================================ sahne 1: tüplü televizyon
+// Ekran küçülüp TV'nin içine girer, adam TV'nin yanına vurur, görüntü karlanıp değişir, TV yine tam ekran olur.
+// TV düzeni (son hali): gövde 52..212 x 58..186, ekran 66..180 x 70..172
+static void tvMap(float x, float y, float &X, float &Y) {
+  const float k = ts->tvK;
+  const float x0 = 66 * k, y0 = 70 * k, x1 = 240 - 60 * k, y1 = 240 - 68 * k;
+  X = x0 + (x - 66) * (x1 - x0) / 114 + ts->shake; Y = y0 + (y - 70) * (y1 - y0) / 102;
+}
+static float tvScale() { return (240 - 174 * ts->tvK) / 114; }
+static void tvRect(float x, float y, float w, float h, float r, uint16_t c) {
+  float X0, Y0, X1, Y1; tvMap(x, y, X0, Y0); tvMap(x + w, y + h, X1, Y1);
+  if (!rowsHit(Y0, Y1)) return;
+  const int rr = r * tvScale();
+  if (rr >= 1) tsp->fillRoundRect(X0, Y0 - SY0, X1 - X0 + 0.5f, Y1 - Y0 + 0.5f, rr, c);
+  else tsp->fillRect(X0, Y0 - SY0, X1 - X0 + 0.5f, Y1 - Y0 + 0.5f, c);
+}
+static void tvCirc(float x, float y, float r, uint16_t c) { float X, Y; tvMap(x, y, X, Y); sCirc(X, Y, r * tvScale(), c); }
+static void tvLine(float x0, float y0, float x1, float y1, float w, uint16_t c) {
+  float a, b, cc, d; tvMap(x0, y0, a, b); tvMap(x1, y1, cc, d); sThick(a, b, cc, d, max(1.0f, w * tvScale()), c);
+}
+static void drawTVScreen() {
+  float X0, Y0, X1, Y1; tvMap(66, 70, X0, Y0); tvMap(180, 172, X1, Y1);
+  const int iy0 = (int)Y0, ix0 = (int)X0;
+  const int ya = max(SY0, iy0), yb = min<int>(SY0 + TS_H, (int)ceilf(Y1));
+  if (ya >= yb) return;
+  const int sw = max(1, (int)(X1 - X0 + 0.5f)), sh = max(1, (int)(Y1 - Y0 + 0.5f));
+  const int xa = max(0, ix0), xb = min<int>(W, (int)ceilf(X1));
+  const int32_t stp = (TX << 16) / sw;
+  const float g = ts->glitch;
+  const int scan = 256 - (int)(80 * ts->tvK);                          // tarama çizgileri
+  const int fl = 256 - (int)(g * (hsh(ts->frame, 1, 3) & 127));        // titreme
+  const int noiseT = (int)(g * g * 255);                                // kar
+  for (int y = ya; y < yb; y++) {
+    int v = (y - iy0) * TX / sh; if (v < 0) v = 0; else if (v >= TX) v = TX - 1;
+    const int xo = g > 0 ? (((int)hsh(y >> 2, 5, ts->frame) - 128) * (int)(g * 64)) >> 9 : 0;   // yatay kayma
+    const bool bar = g > 0 && ((y - (int)(ts->frame * 9)) & 63) < 6;                           // kayan parlak bant
+    int k = (((y - iy0) & 1) ? scan : 256) * fl >> 8;
+    if (bar) k = min(256, k + 70);
+    uint16_t *row = SB + (y - SY0) * W;
+    const uint16_t *tr = gTex + v * TX;
+    int32_t uf = (int32_t)(xa - ix0 + xo) * stp;
+    for (int x = xa; x < xb; x++, uf += stp) {
+      int u = uf >> 16; if (u < 0) u = 0; else if (u >= TX) u = TX - 1;
+      uint16_t c = tr[u];
+      if (noiseT && hsh(x, y, ts->frame) < noiseT) { const uint16_t n = hsh(x + 7, y, ts->frame) >> 3; c = be16((n << 11) | (n << 6) | n); }
+      else if (k < 256) c = shadeBE(c, k);
+      row[x] = c;
+    }
+  }
+}
+static void drawTVScene() {
+  {   // şeridi ekran tamamen kaplıyorsa duvarı ve gövdeyi çizmeye gerek yok
+    float X0, Y0, X1, Y1; tvMap(66, 70, X0, Y0); tvMap(180, 172, X1, Y1);
+    if (X0 <= 0 && X1 >= W && Y0 <= SY0 && Y1 >= SY0 + TS_H) { drawTVScreen(); drawParts(); return; }
+  }
+  for (int y = SY0; y < SY0 + TS_H; y++) wallRow(y, SB + (y - SY0) * W);
+  const uint16_t wood = tft.color565(132, 78, 40), woodD = tft.color565(86, 48, 24), dark = tft.color565(16, 14, 18),
+                 metal = tft.color565(185, 185, 196), shadow = tft.color565(8, 5, 12);
+  tvRect(66, 184, 8, 20, 0, dark); tvRect(190, 184, 8, 20, 0, dark);                 // ayaklar
+  tvLine(132, 58, 104, 16, 2, metal); tvLine(132, 58, 168, 20, 2, metal);           // anten
+  tvCirc(104, 16, 3, metal); tvCirc(168, 20, 3, metal);
+  tvCirc(132, 58, 9, dark);
+  tvRect(57, 63, 160, 128, 12, shadow);                                              // gölge
+  tvRect(52, 58, 160, 128, 12, wood);                                                // gövde
+  tvRect(60, 64, 128, 114, 8, dark);                                                 // çerçeve
+  tvRect(192, 66, 16, 112, 4, woodD);                                                // düğme paneli
+  tvCirc(200, 86, 5, metal); tvCirc(200, 108, 5, metal);
+  tvCirc(200, 82, 1.2f, dark); tvCirc(203, 108, 1.2f, dark);
+  for (int i = 0; i < 6; i++) tvRect(195, 126 + i * 6, 10, 2, 0, dark);              // hoparlör
+  tvCirc(200, 168, 2, ts->glitch > 0.9f ? tft.color565(255, 210, 60) : tft.color565(255, 40, 40));
+  drawTVScreen();
+  drawMan();
+  drawParts();
+}
+static void sceneTV(const String &next) {
+  ts->manDir = 1; ts->cig = 2; ts->armA = 0.25f; ts->fireI = 0; ts->tvK = 0; ts->shake = 0; ts->glitch = 0;
+  uint32_t t0 = millis(), e, last = t0;
+  bool swapped = false, hit = false;
+  while ((e = millis() - t0) < 4700) {
+    const uint32_t now = millis();
+    const float dt = (now - last) / 1000.0f;
+    last = now;
+    const float oldK = ts->tvK;
+    // ekran küçülüp TV'ye girer ... sonda yine büyür
+    ts->tvK = e < 900 ? easeInOutCubic(e / 900.0f) : (e < 3800 ? 1.0f : 1 - easeInOutCubic((e - 3800) / 900.0f));
+    // adam gelir, kolunu geri çeker, TV'nin yanına vurur, gider
+    ts->manOn = e > 900 && e < 3800;
+    if (e < 2100) { ts->walking = true; ts->manDir = 1; ts->manX = -25 + 43 * clamp01((e - 900) / 1200.0f); ts->manPhase += dt * 9; }
+    else if (e < 3000) { ts->walking = false; ts->manX = 18; }
+    else { ts->walking = true; ts->manDir = -1; ts->manX = 18 - 60 * clamp01((e - 3000) / 800.0f); ts->manPhase += dt * 9; }
+    if (e >= 2100 && e < 2400) ts->armA = 0.25f - 1.15f * smooth01((e - 2100) / 300.0f);
+    else if (e >= 2400 && e < 2520) ts->armA = -0.9f + 2.45f * ((e - 2400) / 120.0f);
+    else if (e >= 2520 && e < 2900) ts->armA = 1.55f - 1.3f * smooth01((e - 2520) / 380.0f);
+    if (e >= 2520 && !hit) {
+      hit = true;
+      for (int i = 0; i < 12; i++) spawn(2, 52, 133 + frand(-6, 6), frand(-30, 90), frand(-90, 40), frand(0.25f, 0.5f), frand(2, 3.5f));
+    }
+    // sarsıntı ve parazit; en yoğun karda resim değişir
+    ts->shake = hit && e < 3100 ? sinf(e * 0.09f) * 6 * (1 - (e - 2520) / 580.0f) : 0;
+    if (!hit) ts->glitch = 0;
+    else if (e < 2850) ts->glitch = 0.35f + 0.25f * (hsh(ts->frame, 2, 9) / 255.0f);
+    else if (e < 2980) ts->glitch = 1;
+    else ts->glitch = max(0.0f, 1 - (e - 2980) / 650.0f);
+    if (e >= 2900 && !swapped) { swapped = true; loadTex(next); last = millis(); }
+    partsStep(dt);
+    DR d;
+    if (ts->tvK != oldK || ts->tvK < 1) d.all();
+    else {
+      if (ts->manOn) d.add(FLOOR_Y - 112, FLOOR_Y + 6);
+      if (ts->glitch > 0 || ts->shake != 0) d.add(10, FLOOR_Y + 2);
+      partsRange(d);
+    }
+    renderFrame(drawTVScene, d.a, d.b);
+  }
+  ts->tvK = 0; ts->shake = 0; ts->glitch = 0; ts->manOn = false;
+  for (auto &p : ts->p) p.life = 0;
+  renderFrame(drawTVScene);
 }
 
 static void transFree() {
@@ -2273,8 +2193,12 @@ bool bgTransition(const String &next, uint8_t kind) {
     return false;
   }
   SB = (uint16_t *)tsp->getPointer();
+  gTrFrames = gTrMs = gTrMax = gTrDraw = gTrPush = gTrLast = 0;
+  const uint32_t trT0 = millis();
   loadTex(bgName.length() ? bgName : cfg.current);
-  if (kind == TR_CAR) sceneCar(next); else sceneBurn(next);
+  gPrevY0 = 0; gPrevY1 = H - 1;
+  if (kind == TR_TV) sceneTV(next); else sceneBurn(next);
+  gTrMs = millis() - trT0;
   transFree();
   bgName = next;
   refreshScreen();
@@ -2284,7 +2208,7 @@ void runPendingBg() {
   pendingOn = false;
   uint8_t k = pendingKind ? pendingKind : cfg.bgAnim;
   pendingKind = 0;
-  if (k == TR_MIX) { gTrFlip = !gTrFlip; k = gTrFlip ? TR_CAR : TR_BURN; }
+  if (k == TR_MIX) { gTrFlip = !gTrFlip; k = gTrFlip ? TR_TV : TR_BURN; }
   if (k == TR_OFF || !bgTransition(pendingBg, k)) { bgName = pendingBg; refreshScreen(); }
 }
 void queueBg(const String &name, uint8_t kind) {
@@ -2324,6 +2248,7 @@ void handleInfo() {
   doc["up"] = millis() / 1000;
   doc["bgType"] = (int)bgType;
   doc["gifErr"] = gGifErr; doc["gifFails"] = gGifFails;
+  doc["trFrames"] = gTrFrames; doc["trMs"] = gTrMs; doc["trMax"] = gTrMax; doc["trDraw"] = gTrDraw; doc["trPush"] = gTrPush;
   doc["thumbs"] = [] () { int n = 0; Dir d = LittleFS.openDir("/th"); while (d.next()) n++; return n; } ();
   doc["reset"] = ESP.getResetInfo();
   time_t now = time(nullptr);
@@ -2462,11 +2387,11 @@ void handleAnim() {
   sendOk(true);
   if (n == "connect") startConnectAnim("onizleme");
   else if (n == "copy") startCopyDemo();
-  else if (n == "car" || n == "burn") {
+  else if (n == "tv" || n == "car" || n == "burn") {
     String next = bgName;
     for (size_t i = 0; i < files.size(); i++) if (files[i].name == bgName) { next = files[(i + 1) % files.size()].name; break; }
     if (!next.length() && !files.empty()) next = files[0].name;
-    queueBg(next, n == "car" ? TR_CAR : TR_BURN);
+    queueBg(next, n == "burn" ? TR_BURN : TR_TV);
   }
   else if (n == "boot") {
     if (anim == AN_CONNECT) animCleanup();

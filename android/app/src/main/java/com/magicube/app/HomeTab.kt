@@ -14,7 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -47,7 +47,7 @@ import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.sin
 
-val TRANSITION_NAMES = listOf("Kapalı", "Araba", "Sigara", "Karışık")
+val TRANSITION_NAMES = listOf("Kapalı", "TV", "Sigara", "Karışık")
 
 /** Telefonun saatine bağlı, her karede güncellenen zaman. */
 @Composable
@@ -181,7 +181,7 @@ fun HomeTab(state: AppState, s: CubeSettings, onGoTab: (Int) -> Unit) {
         SectionTitle("Resim değişim animasyonu")
         Text("Küpte resim değişirken oynar. İzlemek için birine dokun.", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            NeonButton("Araba", Modifier.weight(1f), icon = Icons.Default.DirectionsCar, subtle = true) { state.fire { anim("car") } }
+            NeonButton("TV", Modifier.weight(1f), icon = Icons.Default.Tv, subtle = true) { state.fire { anim("tv") } }
             NeonButton("Sigara", Modifier.weight(1f), icon = Icons.Default.LocalFireDepartment, subtle = true) { state.fire { anim("burn") } }
         }
     }

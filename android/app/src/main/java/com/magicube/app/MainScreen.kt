@@ -58,7 +58,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Gif
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Memory
@@ -355,15 +355,15 @@ private fun ScreenTab(state: AppState, s: CubeSettings, onPickImage: (Uri) -> Un
             PillChoice(TRANSITION_NAMES.mapIndexed { i, n -> i to n }, s.bgAnim, { v -> state.edit { it.copy(bgAnim = v) } })
             Text(
                 when (s.bgAnim) {
-                    1 -> "Resim küpe dönüşüp uçar, yolda bir araba kayarak çıkar, yeni resimli küp dönerek gelir."
+                    1 -> "Ekran küçülüp tüplü bir televizyona girer, biri TV'nin yanına vurur, görüntü karlanıp değişir, TV yine tam ekran olur."
                     2 -> "Bir adam gelip sigarasını resme atar, resim yanar ve yenisi belirir."
-                    3 -> "Araba ve sigara sırayla oynar."
+                    3 -> "TV ve sigara sırayla oynar."
                     else -> "Resim animasyonsuz değişir."
                 },
                 color = Neo.TextDim, style = MaterialTheme.typography.bodySmall,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                NeonButton("Araba", Modifier.weight(1f), icon = Icons.Default.DirectionsCar, subtle = true) { state.fire { anim("car") } }
+                NeonButton("TV", Modifier.weight(1f), icon = Icons.Default.Tv, subtle = true) { state.fire { anim("tv") } }
                 NeonButton("Sigara", Modifier.weight(1f), icon = Icons.Default.LocalFireDepartment, subtle = true) { state.fire { anim("burn") } }
             }
         }
