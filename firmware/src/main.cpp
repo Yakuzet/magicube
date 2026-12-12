@@ -25,7 +25,7 @@
 #include <algorithm>
 #include <new>
 
-static const char *FW_VERSION = "1.4.0";
+static const char *FW_VERSION = "1.4.1";
 static const char *DEVICE_NAME = "magicube";
 
 #define W 240
@@ -1029,7 +1029,12 @@ void gifDraw(GIFDRAW *pDraw) {
 }
 
 int gGifErr = 0;
+uint16_t gGifFails = 0;
 #define GIF_MIN_FREE 5000          // GIF açıkken Wi-Fi için bırakılacak en az bellek
+static void dropLayersForGif() {
+  dropLayer(L[LY_DATE], gDateMask); dropLayer(L[LY_TEXT], gTextMask);
+  free(gRainLUT); gRainLUT = nullptr;
+}
 static void rebuildLayers() {
   buildText();
   gDateStr = "\x01";
@@ -1051,8 +1056,7 @@ void showBackground(const String &name) {
     String path = "/bg/" + name;
     if (name.endsWith(".gif")) {
       // GIF ~24 KB'lık tek parça ister: önce küçük katmanları boşalt ki en büyük boş blok GIF'e kalsın
-      dropLayer(L[LY_DATE], gDateMask); dropLayer(L[LY_TEXT], gTextMask);
-      free(gRainLUT); gRainLUT = nullptr;
+      dropLayersForGif();
       gif = new (std::nothrow) AnimatedGIF();
       if (gif) gif->begin(BIG_ENDIAN_PIXELS);
       bool ok = gif && gif->open(path.c_str(), gifOpen, gifClose, gifRead, gifSeek, gifDraw);
@@ -1717,6 +1721,57 @@ static void sThick(float x0, float y0, float x1, float y1, float w, uint16_t c) 
   sCirc(x1, y1, w / 2 - 0.5f, c);
 }
 
+// --- GIF'in ilk karesinden 60x60 küçük kopya (/th/<ad>.565), geçişlerde doku olarak kullanılır ---
+static File gThumbF;
+static uint16_t gThumbRow[TX];
+static String thumbPath(const String &name) { return "/th/" + name + ".565"; }
+static void thumbDraw(GIFDRAW *pDraw) {
+  const int y = pDraw->iY + pDraw->y;
+  if (y >= H || (y & 3)) return;
+  const uint16_t *pal = pDraw->pPalette;
+  const uint8_t *src = pDraw->pPixels;
+  const uint8_t tr = pDraw->ucTransparent, bgc = pDraw->ucBackground;
+  int n = 0, x0 = -1;
+  for (int tx = 0; tx < TX; tx++) {
+    const int x = tx * 4 - pDraw->iX;
+    if (x < 0 || x >= pDraw->iWidth) { if (x0 >= 0) break; continue; }
+    if (x0 < 0) x0 = tx;
+    uint8_t c = src[x];
+    if (pDraw->ucHasTransparency && c == tr) c = bgc;
+    gThumbRow[n++] = pal[c];
+  }
+  if (n <= 0) return;
+  gThumbF.seek(((y >> 2) * TX + x0) * 2);
+  gThumbF.write((const uint8_t *)gThumbRow, n * 2);
+}
+static void dropLayersForGif();
+static void rebuildLayers();
+// Yoksa üretir. Geçiş tamponları ayrılmadan ÖNCE çağrılmalı (GIF çözücü ~24 KB ister).
+static void ensureGifThumb(const String &name) {
+  if (!name.endsWith(".gif") || !fileExists(name)) return;
+  const String tp = thumbPath(name);
+  if (LittleFS.exists(tp)) return;
+  LittleFS.mkdir("/th");
+  gThumbF = LittleFS.open(tp, "w");
+  if (!gThumbF) return;
+  memset(gThumbRow, 0, sizeof(gThumbRow));
+  for (int i = 0; i < TX; i++) gThumbF.write((const uint8_t *)gThumbRow, sizeof(gThumbRow));
+  dropLayersForGif();
+  AnimatedGIF *g = new (std::nothrow) AnimatedGIF();
+  bool ok = false;
+  if (g) {
+    g->begin(BIG_ENDIAN_PIXELS);
+    if (g->open(("/bg/" + name).c_str(), gifOpen, gifClose, gifRead, gifSeek, thumbDraw)) {
+      int d; ok = g->playFrame(false, &d) >= 0;
+      g->close();
+    }
+    delete g;
+  }
+  gThumbF.close();
+  rebuildLayers();
+  if (!ok) LittleFS.remove(tp);
+}
+
 // --- resmin küçük kopyası (doku) ---
 bool texOut(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bmp) {
   if (y >= TX) return false;
@@ -1736,8 +1791,11 @@ static void loadTex(const String &name) {
     ok = TJpgDec.drawFsJpg(0, 0, ("/bg/" + name).c_str(), LittleFS) == JDR_OK;
     TJpgDec.setJpgScale(1);
     TJpgDec.setCallback(jpgOut);
+  } else if (name.endsWith(".gif")) {
+    File f = LittleFS.open(thumbPath(name), "r");
+    if (f) { ok = f.read((uint8_t *)gTex, TX * TX * 2) == TX * TX * 2; f.close(); }
   }
-  if (!ok) {   // GIF veya resim yok: neon desen
+  if (!ok) {   // küçük kopya yok: neon desen
     const float base = random(360);
     for (int y = 0; y < TX; y++)
       for (int x = 0; x < TX; x++) {
@@ -2202,6 +2260,8 @@ static void transFree() {
 // Eski resimden yeni resme animasyonlu geçiş. Bellek yetmezse false döner.
 bool bgTransition(const String &next, uint8_t kind) {
   closeBackground();   // GIF belleğini boşalt
+  ensureGifThumb(bgName.length() ? bgName : cfg.current);
+  ensureGifThumb(next);
   tsp = new (std::nothrow) TFT_eSprite(&tft);
   if (tsp) { tsp->setColorDepth(16); if (!tsp->createSprite(W, TS_H)) { delete tsp; tsp = nullptr; } }
   gTex = (uint16_t *)malloc(TX * TX * 2);
@@ -2263,7 +2323,8 @@ void handleInfo() {
   doc["current"] = bgName;
   doc["up"] = millis() / 1000;
   doc["bgType"] = (int)bgType;
-  doc["gifErr"] = gGifErr;
+  doc["gifErr"] = gGifErr; doc["gifFails"] = gGifFails;
+  doc["thumbs"] = [] () { int n = 0; Dir d = LittleFS.openDir("/th"); while (d.next()) n++; return n; } ();
   doc["reset"] = ESP.getResetInfo();
   time_t now = time(nullptr);
   doc["time"] = (uint32_t)now;
@@ -2318,6 +2379,7 @@ void handleDelete() {
   const bool wasShown = (bgName == n);
   if (wasShown) closeBackground();
   LittleFS.remove("/bg/" + n);
+  LittleFS.remove(thumbPath(n));
   refreshFiles();
   if (cfg.current == n) { cfg.current = ""; saveSettings(); }
   if (wasShown) { bgName = files.empty() ? String("") : files[0].name; refreshScreen(); }
@@ -2347,6 +2409,7 @@ void handleUploadStream() {
     if (uploadFile) uploadFile.close();
     if (uploadOk) {
       LittleFS.remove("/bg/" + uploadName);
+      LittleFS.remove(thumbPath(uploadName));
       uploadOk = LittleFS.rename("/bg/_up.tmp", "/bg/" + uploadName);
     }
     if (!uploadOk) LittleFS.remove("/bg/_up.tmp");
@@ -2575,7 +2638,12 @@ void playTick() {
   tft.startWrite();
   int r = gif->playFrame(false, &d);
   tft.endWrite();
-  if (r < 0) { closeBackground(); showBackground(""); return; }
+  if (r < 0) {   // kare okunamadı: resmi kaybetmek yerine dosyayı yeniden aç
+    gGifFails++;
+    const String n = bgName;
+    closeBackground(); showBackground(n);
+    return;
+  }
   if (r == 0) gif->reset();
   nextFrameAt = millis() + (d > 0 ? d : 100);
 }

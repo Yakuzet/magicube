@@ -1,5 +1,7 @@
 package com.magicube.app
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -529,6 +531,8 @@ private fun DeviceTab(state: AppState, s: CubeSettings, onChangeCube: () -> Unit
         }
     }
 
+    TimeZoneCard(state, s)
+
     GlassCard(Modifier.fillMaxWidth()) {
         SectionTitle("Cihaz")
         NeonButton("Başka küp seç", Modifier.fillMaxWidth(), subtle = true, onClick = onChangeCube)
@@ -617,6 +621,46 @@ private fun NightTimeline(from: Int, to: Int) {
             listOf("00", "06", "12", "18", "24").forEachIndexed { i, l ->
                 Text(l, Modifier.weight(1f), color = Neo.TextDim, style = MaterialTheme.typography.labelSmall,
                     textAlign = when (i) { 0 -> TextAlign.Start; 4 -> TextAlign.End; else -> TextAlign.Center })
+            }
+        }
+    }
+}
+
+private val TZ_LIST = listOf(
+    "Europe/Istanbul" to "İstanbul", "Europe/London" to "Londra", "Europe/Lisbon" to "Lizbon",
+    "Europe/Berlin" to "Berlin", "Europe/Paris" to "Paris", "Europe/Amsterdam" to "Amsterdam",
+    "Europe/Rome" to "Roma", "Europe/Madrid" to "Madrid", "Europe/Athens" to "Atina",
+    "Europe/Kiev" to "Kiev", "Europe/Moscow" to "Moskova", "Asia/Baku" to "Bakü",
+    "Asia/Dubai" to "Dubai", "Asia/Tashkent" to "Taşkent", "Asia/Kolkata" to "Hindistan",
+    "Asia/Shanghai" to "Çin", "Asia/Tokyo" to "Tokyo", "Australia/Sydney" to "Sidney",
+    "America/New_York" to "New York", "America/Chicago" to "Chicago", "America/Denver" to "Denver",
+    "America/Los_Angeles" to "Los Angeles", "America/Sao_Paulo" to "São Paulo", "UTC" to "UTC",
+)
+
+/** Saat dilimi: telefonla otomatik eşitleme ya da listeden elle seçim. */
+@Composable
+private fun TimeZoneCard(state: AppState, s: CubeSettings) {
+    val options = remember { TZ_LIST.mapNotNull { (id, n) -> runCatching { TimeZones.phonePosix(java.time.ZoneId.of(id)) to n }.getOrNull() } }
+    val phone = remember { runCatching { java.time.ZoneId.systemDefault().id }.getOrDefault("?") }
+    GlassCard(Modifier.fillMaxWidth()) {
+        SectionTitle("Saat dilimi")
+        NeonSwitchRow("Telefonla aynı", state.tzAuto, "Telefonun saat dilimi: $phone") { state.changeTzAuto(it) }
+        if (!state.tzAuto) {
+            val cur = options.firstOrNull { it.first == s.tz }?.second
+            Text("Seçili: ${cur ?: s.tz}", color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
+            Column(Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                options.distinctBy { it.second }.forEach { (tz, n) ->
+                    val on = tz == s.tz && n == cur
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            .background(if (on) Neo.Cyan.copy(alpha = 0.15f) else Color.Transparent)
+                            .clickable { state.edit { it.copy(tz = tz) } }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Text(n, Modifier.weight(1f), color = if (on) Neo.Cyan else Neo.Text)
+                        Text(tz.substringBefore(","), color = Neo.TextDim, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
             }
         }
     }

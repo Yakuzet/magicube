@@ -54,6 +54,13 @@ class AppState(context: Context) {
     var api by mutableStateOf(host?.let { CubeApi(it) })
         private set
     val thumbs = mutableStateMapOf<String, ImageBitmap>()
+    /** Açıkken küpün saat dilimi telefonunkiyle eşitlenir. */
+    var tzAuto by mutableStateOf(prefs.getBoolean("tzAuto", true))
+        private set
+    fun changeTzAuto(on: Boolean) {
+        tzAuto = on; prefs.edit().putBoolean("tzAuto", on).apply()
+        if (on) runCatching { TimeZones.phonePosix() }.getOrNull()?.let { tz -> edit { it.copy(tz = tz) } }
+    }
     private var saveJob: Job? = null
     private var briJob: Job? = null
     private var helloSent = false
@@ -75,6 +82,9 @@ class AppState(context: Context) {
             info = i
             if (saveJob?.isActive != true) settings = i.settings
             error = null
+            // küpün saat dilimini telefonunkine eşitle (yanlış saat gösterilmesin)
+            val tz = runCatching { TimeZones.phonePosix() }.getOrNull()
+            if (tzAuto && tz != null && saveJob?.isActive != true && i.settings.tz != tz) edit { it.copy(tz = tz) }
             if (!helloSent) {
                 helloSent = true
                 scope.launch { runCatching { a.hello("${Build.MANUFACTURER} ${Build.MODEL}".trim()) } }
