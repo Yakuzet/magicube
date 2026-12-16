@@ -1,3 +1,5 @@
+<sub><sup><i>AI copilot used</i></sup></sub>
+
 # magicube
 
 Custom firmware for the GeekMagic HelloCubic Lite + an Android app.
